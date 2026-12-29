@@ -207,7 +207,14 @@ jobs:
           LLVM_PREFIX=$(brew --prefix llvm@20)
           LLD_PREFIX=$(brew --prefix lld@20)
           BISON_PREFIX=$(brew --prefix bison)
-          # Expose the LLVM utilities to NativeMetal without shadowing Xcode clang.
+          # Archive builders resolve unversioned Homebrew prefixes instead of using PATH.
+          # Keep the full toolchains local to those builders; XNU uses Xcode clang.
+          for prefix in "$LLVM_PREFIX" "$LLD_PREFIX"; do
+            alias_path="${prefix%@20}"
+            if [ ! -e "$alias_path" ]; then
+              ln -s "$prefix" "$alias_path"
+            fi
+          done
           mkdir -p "$RUNNER_TEMP/llvm-tools"
           ln -s "$LLVM_PREFIX"/bin/llvm-* "$RUNNER_TEMP/llvm-tools/"
           echo "$RUNNER_TEMP/llvm-tools" >> "$GITHUB_PATH"
