@@ -197,9 +197,15 @@ jobs:
 
       - name: Install build tools
         run: |
-          brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup unifdef openssl@3 zstd blacktop/tap/ipsw glslang
-          LLVM_PREFIX=$(brew --prefix llvm)
-          LLD_PREFIX=$(brew --prefix lld)
+          # Intel images ship LLVM 20, Rust, CMake, Ninja, OpenSSL and zstd.
+          HOMEBREW_NO_INSTALL_UPGRADE=1 brew install dtc lld@20 mtools bison unifdef blacktop/tap/ipsw
+          curl -fsSL --retry 3 https://github.com/KhronosGroup/glslang/releases/download/16.7.0/glslang-16.7.0-macos-universal-release.tar.gz -o "$RUNNER_TEMP/glslang.tar.gz"
+          echo "acda3719606175cb4617ef6b510ddf5048d46b9106c7c4482c377b176cb43972  $RUNNER_TEMP/glslang.tar.gz" | shasum -a 256 -c -
+          mkdir "$RUNNER_TEMP/glslang"
+          tar -xzf "$RUNNER_TEMP/glslang.tar.gz" -C "$RUNNER_TEMP/glslang"
+          echo "$RUNNER_TEMP/glslang/bin" >> "$GITHUB_PATH"
+          LLVM_PREFIX=$(brew --prefix llvm@20)
+          LLD_PREFIX=$(brew --prefix lld@20)
           BISON_PREFIX=$(brew --prefix bison)
           # Keep Homebrew llvm OFF PATH so Xcode clang compiles XNU/macOS cleanly.
           {
