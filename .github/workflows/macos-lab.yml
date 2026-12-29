@@ -25,6 +25,10 @@ on:
         description: Build the userdata root image
         type: boolean
         default: true
+      expand_512gb:
+        description: Grow the 12 GB / 512 GB first-install seed from run 52453587510 to 460 GiB
+        type: boolean
+        default: false
       export_build_inputs:
         description: Export cached XNU objects and the SDK for a local build
         type: boolean
@@ -186,7 +190,8 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           key: sheng-macos27-nativemetal-v2-${{ inputs.page_size }}-${{ runner.os }}-${{ github.run_id }}
-          restore-keys: sheng-macos27-nativemetal-v2-${{ inputs.page_size }}-${{ runner.os }}-
+          restore-keys: sheng-macos27-nativemetal-v2-${{ inputs.page_size }}-${{ runner.os }}-${{ inputs.expand_512gb && '52453587510' || '' }}
+          fail-on-cache-miss: ${{ inputs.expand_512gb }}
           path: |
             UniXNU/out/feeds
             NativeMetal/target
@@ -194,6 +199,20 @@ jobs:
             ${{ steps.refs.outputs.work_dir }}/runtime/data.dbr
             device/drivers/Ath12kWifi/deps
             device/.cache/firmware
+
+      - name: Select original 12 GB installation seed
+        if: inputs.expand_512gb
+        env:
+          TARGET: ${{ inputs.ram }}
+          ROOT_STORAGE: ${{ inputs.root_storage }}
+          SEED: ${{ steps.refs.outputs.work_dir }}/runtime/data.dbr
+        run: |
+          if [ "$TARGET" != 12gb ] || [ "$ROOT_STORAGE" != true ]; then
+            echo "Expansion requires ram=12gb and root_storage=true" >&2
+            exit 1
+          fi
+          # Bind this first-install variant to the preserved seed, even on a partial cache match.
+          echo "aa06134a1efc3b110cd66d5537567cfc82526e9d58c2e22083cefa69c0e3bb7b  $SEED" | shasum -a 256 -c -
 
       - name: Install build tools
         run: |
@@ -291,6 +310,17 @@ jobs:
             python3 ../device/scripts/prepare-macos-install.py --reuse-policies
           fi
 
+      - name: Grow the original APFS seed for 512 GB storage
+        if: inputs.expand_512gb
+        env:
+          WORK_DIR: ${{ steps.refs.outputs.work_dir }}
+        run: |
+          # The resolved tree supplies the board's pinned DarwinBoot packer.
+          export PYTHONPATH="$PWD/$WORK_DIR/tree/drivers/DarwinBoot/Test"
+          seed="$WORK_DIR/runtime/data.dbr"
+          python3 UniXNU/scripts/seed-data-grow.py --gib 460 "$seed" "$WORK_DIR/runtime/data-460.dbr"
+          mv "$WORK_DIR/runtime/data-460.dbr" "$seed"
+
       - name: Build images
         id: build-images
         working-directory: device
@@ -330,12 +360,16 @@ jobs:
           [ -f "$WORK_DIR/runtime/data.dbr" ] && cp "$WORK_DIR/runtime/data.dbr" artifacts/
           if [ "$BUILD_ROOT_STORAGE" = true ] && [ -f "$WORK_DIR/userdata/userdata-root.img" ]; then
             cp "$WORK_DIR/userdata/userdata-root.json" artifacts/
-            zstd -T0 -3 --sparse "$WORK_DIR/userdata/userdata-root.img" -o artifacts/userdata-root.img.zst
+            if [ '${{ inputs.expand_512gb }}' = true ] && python3 -c 'import json; print(json.load(open("artifacts/userdata-root.json"))["image_sha256"])' | grep -qx 35b1c581c7074c626b4b3750af93901a988425e42671f1aaeafd7fd6e13de199; then
+              echo "Reuse userdata-root.img from run 52453587510 (same SHA-256)." > artifacts/ROOT-IMAGE.txt
+            else
+              zstd -T0 -3 --sparse "$WORK_DIR/userdata/userdata-root.img" -o artifacts/userdata-root.img.zst
+            fi
           fi
 
       - uses: actions/upload-artifact@v4
         with:
-          name: sheng-macos-27-${{ inputs.page_size }}
+          name: sheng-macos-27-${{ inputs.page_size }}${{ inputs.expand_512gb && '-460gib' || '' }}
           path: artifacts/
           compression-level: 0
           retention-days: 1
@@ -352,7 +386,7 @@ jobs:
           retention-days: 1
 
       - name: Save build inputs
-        if: always() && steps.build-images.outcome == 'success' && steps.build-cache.outputs.cache-hit != 'true'
+        if: always() && !inputs.expand_512gb && steps.build-images.outcome == 'success' && steps.build-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           key: sheng-macos27-nativemetal-v2-${{ inputs.page_size }}-${{ runner.os }}-${{ github.run_id }}
