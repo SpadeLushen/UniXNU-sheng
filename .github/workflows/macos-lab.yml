@@ -264,7 +264,7 @@ jobs:
         run: |
           mkdir -p "$WORK_DIR/runtime"
           cd "$RUNNER_TEMP/installed"
-          mcopy -i installed.fat ::/Payloads/scratch-data.img data.dbr
+          mcopy -i installed.fat ::/EFI/UniXNU/Payloads/scratch-data.img data.dbr
           echo '7fef18cbcd2f15ffd5c7461e4a0d999ff6c5c6b246a791236756c3ec89e38c8f  data.dbr' | shasum -a 256 -c -
           cp data.dbr "$GITHUB_WORKSPACE/$WORK_DIR/runtime/data.dbr"
 
