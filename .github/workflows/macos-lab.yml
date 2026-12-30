@@ -20,7 +20,7 @@ on:
         description: UEFI RAM memory-map target (all builds boot-8gb.img, boot-12gb.img and boot-16gb.img)
         type: choice
         options: ["all", "8gb", "12gb", "16gb"]
-        default: "all"
+        default: "12gb"
       root_storage:
         description: Build the userdata root image
         type: boolean
@@ -181,11 +181,18 @@ jobs:
           DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version
           DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk iphoneos --show-sdk-version
 
-      - name: Download the installed 460 GiB build
+      - name: Bind live status to the installed AKS driver
+        run: |
+          driver=UniXNU/drivers/AppleKeyStoreState
+          git -C "$driver" rev-parse HEAD | grep -qx 25b0619fcd700be9e3d0289c7a6b7404a6f69df5
+          printf '\n' >> "$driver/NativeKeyStoreEvents.cpp"
+          cat device/package/Aks501State.inc >> "$driver/NativeKeyStoreEvents.cpp"
+
+      - name: Download the verified diagnostic image
         uses: actions/download-artifact@v5
         with:
-          name: sheng-macos-27-16k-460gib
-          run-id: 52514329693
+          name: sheng-macos-27-16k-460gib-gpt-ro
+          run-id: 52667481603
           github-token: ${{ github.token }}
           path: ${{ runner.temp }}/installed
 
@@ -196,8 +203,8 @@ jobs:
           test '${{ inputs.ram }}' = 12gb
           test '${{ inputs.page_size }}' = 16k
           test '${{ inputs.root_storage }}' = true
-          mkdir -p "$WORK_DIR/runtime"
-          cp "$RUNNER_TEMP/installed/data.dbr" "$WORK_DIR/runtime/data.dbr"
+          python3 -m pip install --only-binary=:all: uefi-firmware==1.17
+          python3 device/package/recover-installed-fat.py "$RUNNER_TEMP/installed"
 
       - name: Install build tools
         run: |
@@ -250,6 +257,16 @@ jobs:
           fi
           rustup toolchain install "$RUST_CHANNEL" --profile minimal --component rust-src
           rustup default "$RUST_CHANNEL"
+
+      - name: Recover the installed Data seed from the FAT payload
+        env:
+          WORK_DIR: ${{ steps.refs.outputs.work_dir }}
+        run: |
+          mkdir -p "$WORK_DIR/runtime"
+          cd "$RUNNER_TEMP/installed"
+          mcopy -i installed.fat ::/Payloads/scratch-data.img data.dbr
+          echo '7fef18cbcd2f15ffd5c7461e4a0d999ff6c5c6b246a791236756c3ec89e38c8f  data.dbr' | shasum -a 256 -c -
+          cp data.dbr "$GITHUB_WORKSPACE/$WORK_DIR/runtime/data.dbr"
 
       - name: Identify kernel SDK cache
         id: kernel-sdk
@@ -324,7 +341,7 @@ jobs:
           subprocess.run(['./unixnu', 'build', 'userdata', '--os', 'macos-27', *objects], check=True)
           PY
 
-      - name: Package the diagnostic boot image only
+      - name: Package the AKS maintenance boot image for the local recipient
         env:
           WORK_DIR: ${{ steps.refs.outputs.work_dir }}
         run: |
@@ -337,29 +354,27 @@ jobs:
           if root["image_sha256"] != json.loads((old / "userdata-root.json").read_text())["image_sha256"]:
               raise SystemExit("Diagnostic build does not match installed root")
           kernel = (work / "kernel/kernel.macho").read_bytes()
-          if b"unixnu_boot_gpt" not in kernel:
-              raise SystemExit("Boot GPT diagnostic missing from kernel")
+          if root["image_sha256"] != "35b1c581c7074c626b4b3750af93901a988425e42671f1aaeafd7fd6e13de199":
+              raise SystemExit("Unexpected root storage identity")
+          for name in (b"unixnu_aks_501", b"_native_aks_user_passcode_kernel", b"_native_aks_501_state"):
+              if name + b"\0" not in kernel:
+                  raise SystemExit(f"Missing AKS component: {name!r}")
+          if b"unixnu_slot_a\0" in kernel:
+              raise SystemExit("Unexpected slot maintenance interface")
           PY
-          mkdir -p artifacts
-          cp "$WORK_DIR/boot/boot-12gb.img" artifacts/boot-12gb-menu5-gpt-ro.img
-          cp "$WORK_DIR/package.manifest.json" "$WORK_DIR/payload/payload.json" "$WORK_DIR/userdata/userdata-root.json" artifacts/
+          mkdir -p artifacts "$RUNNER_TEMP/aks"
+          cp "$WORK_DIR/boot/boot-12gb.img" "$RUNNER_TEMP/aks/boot-12gb-menu5-aks.img"
+          cp "$WORK_DIR/package.manifest.json" "$WORK_DIR/payload/payload.json" "$WORK_DIR/userdata/userdata-root.json" "$RUNNER_TEMP/aks/"
+          zip -0j "$RUNNER_TEMP/aks.zip" "$RUNNER_TEMP/aks/"*
+          "$(brew --prefix openssl@3)/bin/openssl" cms -encrypt -binary -aes-256-gcm -outform DER \
+            -recip device/package/aks-recipient.pem -keyopt rsa_padding_mode:oaep \
+            -in "$RUNNER_TEMP/aks.zip" -out artifacts/aks.zip.cms
 
       - uses: actions/upload-artifact@v4
         with:
-          name: sheng-macos-27-16k-460gib-gpt-ro
-          path: artifacts/
+          name: sheng-macos-27-16k-460gib-aks
+          path: artifacts/aks.zip.cms
           compression-level: 0
-          retention-days: 1
-
-      - uses: actions/upload-artifact@v4
-        if: failure()
-        with:
-          name: build-logs-${{ inputs.page_size }}
-          path: |
-            UniXNU/out/sheng/*/*/logs/*.log
-            UniXNU/out/sheng/*/*/tree/build/native-metal/*.log
-            UniXNU/out/sheng/*/*/tree/build/sheng-source-storage/*.log
-            UniXNU/out/sheng/*/*/tree/build/sheng-source-storage/*.command.json
           retention-days: 1
 
       - name: Save kernel compile records

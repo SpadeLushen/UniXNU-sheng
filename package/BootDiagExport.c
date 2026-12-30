@@ -272,6 +272,10 @@ SYSCTL_PROC(_kern, OID_AUTO, unixnu_fairplay_diag, CTLTYPE_STRING | CTLFLAG_RD |
 // Read-only telemetry for AppleKeyStoreState selectors, per-user bag handles (< -3) and recent non-wrap calls.
 // Read with `sysctl -n kern.unixnu_aks_diag`.
 #include "AksDiagExport.h"
+#include "Aks501Export.h"
+static const char d_aks501[] BDE_DC = "Administrator only: live uid 501 AKS state and one authenticated password sync";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_aks_501, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_aks_501, "A", d_aks501);
 extern _Bool native_aks_state_enabled(void) __attribute__((weak_import));
 extern uint32_t native_aks_lock_state(void) __attribute__((weak_import));
 extern int native_aks_per_user_not_found(void) __attribute__((weak_import));
