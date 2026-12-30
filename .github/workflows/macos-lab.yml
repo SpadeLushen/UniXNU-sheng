@@ -20,7 +20,7 @@ on:
         description: UEFI RAM memory-map target (all builds boot-8gb.img, boot-12gb.img and boot-16gb.img)
         type: choice
         options: ["all", "8gb", "12gb", "16gb"]
-        default: "all"
+        default: "12gb"
       root_storage:
         description: Build the userdata root image
         type: boolean
@@ -65,6 +65,12 @@ jobs:
         with:
           path: device
           submodules: recursive
+
+      - name: Bind the one-shot maintenance code to the pinned UFS driver
+        working-directory: device
+        run: |
+          git -C drivers/ShengUfs rev-parse HEAD | grep -qx d9cdb02ce0f9a601224612cbbc791dc71c101801
+          printf '\n#include "../../package/ShengBootASuccess.inc"\n' >> drivers/ShengUfs/NativeUfs.cpp
 
       - name: Resolve refs and build target
         id: refs
@@ -324,7 +330,7 @@ jobs:
           subprocess.run(['./unixnu', 'build', 'userdata', '--os', 'macos-27', *objects], check=True)
           PY
 
-      - name: Package the diagnostic boot image only
+      - name: Package the one-shot boot A maintenance image only
         env:
           WORK_DIR: ${{ steps.refs.outputs.work_dir }}
         run: |
@@ -335,18 +341,19 @@ jobs:
           work, old = map(Path, sys.argv[1:])
           root = json.loads((work / "userdata/userdata-root.json").read_text())
           if root["image_sha256"] != json.loads((old / "userdata-root.json").read_text())["image_sha256"]:
-              raise SystemExit("Diagnostic build does not match installed root")
+              raise SystemExit("Maintenance build does not match installed root")
           kernel = (work / "kernel/kernel.macho").read_bytes()
-          if b"unixnu_boot_gpt" not in kernel:
-              raise SystemExit("Boot GPT diagnostic missing from kernel")
+          for name in (b"unixnu_boot_gpt", b"unixnu_slot_a", b"_native_ufs_boot_a_action"):
+              if name + b"\0" not in kernel:
+                  raise SystemExit(f"Missing maintenance component: {name!r}")
           PY
           mkdir -p artifacts
-          cp "$WORK_DIR/boot/boot-12gb.img" artifacts/boot-12gb-menu5-gpt-ro.img
+          cp "$WORK_DIR/boot/boot-12gb.img" artifacts/boot-12gb-menu5-slot-a.img
           cp "$WORK_DIR/package.manifest.json" "$WORK_DIR/payload/payload.json" "$WORK_DIR/userdata/userdata-root.json" artifacts/
 
       - uses: actions/upload-artifact@v4
         with:
-          name: sheng-macos-27-16k-460gib-gpt-ro
+          name: sheng-macos-27-16k-460gib-slot-a
           path: artifacts/
           compression-level: 0
           retention-days: 1
