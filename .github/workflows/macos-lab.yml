@@ -20,15 +20,11 @@ on:
         description: UEFI RAM memory-map target (all builds boot-8gb.img, boot-12gb.img and boot-16gb.img)
         type: choice
         options: ["all", "8gb", "12gb", "16gb"]
-        default: "all"
+        default: "12gb"
       root_storage:
         description: Build the userdata root image
         type: boolean
         default: true
-      expand_512gb:
-        description: Grow the 12 GB / 512 GB first-install seed from run 52453587510 to 460 GiB
-        type: boolean
-        default: false
       export_build_inputs:
         description: Export cached XNU objects and the SDK for a local build
         type: boolean
@@ -40,6 +36,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: macos-lab-${{ github.ref }}-${{ inputs.export_build_inputs && 'inputs' || 'images' }}-${{ inputs.page_size }}
@@ -62,7 +59,6 @@ jobs:
       HOMEBREW_NO_AUTO_UPDATE: 1
       GITHUB_TOKEN: ${{ github.token }}
       UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
-      UNIXNU_LAB_PASSWORD: ${{ secrets.UNIXNU_LAB_PASSWORD }}
     steps:
       - name: Check out device sources
         uses: actions/checkout@v4
@@ -185,34 +181,21 @@ jobs:
           DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version
           DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk iphoneos --show-sdk-version
 
-      - name: Restore build inputs
-        id: build-cache
-        uses: actions/cache/restore@v4
+      - name: Download the verified 460 GiB seed source
+        uses: actions/download-artifact@v5
         with:
-          key: sheng-macos27-nativemetal-v2-${{ inputs.page_size }}-${{ runner.os }}-${{ github.run_id }}
-          restore-keys: sheng-macos27-nativemetal-v2-${{ inputs.page_size }}-${{ runner.os }}-${{ inputs.expand_512gb && '52453587510' || '' }}
-          fail-on-cache-miss: ${{ inputs.expand_512gb }}
-          path: |
-            UniXNU/out/feeds
-            NativeMetal/target
-            ${{ steps.refs.outputs.work_dir }}/tree/build/native-metal
-            ${{ steps.refs.outputs.work_dir }}/runtime/data.dbr
-            device/drivers/Ath12kWifi/deps
-            device/.cache/firmware
+          name: sheng-macos-27-16k-460gib-slot-a
+          run-id: 52733180315
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/installed
 
-      - name: Select original 12 GB installation seed
-        if: inputs.expand_512gb
-        env:
-          TARGET: ${{ inputs.ram }}
-          ROOT_STORAGE: ${{ inputs.root_storage }}
-          SEED: ${{ steps.refs.outputs.work_dir }}/runtime/data.dbr
+      - name: Reuse the exact installed seed
         run: |
-          if [ "$TARGET" != 12gb ] || [ "$ROOT_STORAGE" != true ]; then
-            echo "Expansion requires ram=12gb and root_storage=true" >&2
-            exit 1
-          fi
-          # Bind this first-install variant to the preserved seed, even on a partial cache match.
-          echo "aa06134a1efc3b110cd66d5537567cfc82526e9d58c2e22083cefa69c0e3bb7b  $SEED" | shasum -a 256 -c -
+          test '${{ inputs.ram }}' = 12gb
+          test '${{ inputs.page_size }}' = 16k
+          test '${{ inputs.root_storage }}' = true
+          python3 -m pip install --only-binary=:all: uefi-firmware==1.17
+          python3 device/package/recover-installed-fat.py "$RUNNER_TEMP/installed"
 
       - name: Install build tools
         run: |
@@ -266,6 +249,16 @@ jobs:
           rustup toolchain install "$RUST_CHANNEL" --profile minimal --component rust-src
           rustup default "$RUST_CHANNEL"
 
+      - name: Recover the installed Data seed from the FAT payload
+        env:
+          WORK_DIR: ${{ steps.refs.outputs.work_dir }}
+        run: |
+          mkdir -p "$WORK_DIR/runtime"
+          cd "$RUNNER_TEMP/installed"
+          mcopy -i installed.fat ::/EFI/UniXNU/Payloads/scratch-data.img data.dbr
+          echo '7fef18cbcd2f15ffd5c7461e4a0d999ff6c5c6b246a791236756c3ec89e38c8f  data.dbr' | shasum -a 256 -c -
+          cp data.dbr "$GITHUB_WORKSPACE/$WORK_DIR/runtime/data.dbr"
+
       - name: Identify kernel SDK cache
         id: kernel-sdk
         env:
@@ -310,17 +303,6 @@ jobs:
             python3 ../device/scripts/prepare-macos-install.py --reuse-policies
           fi
 
-      - name: Grow the original APFS seed for 512 GB storage
-        if: inputs.expand_512gb
-        env:
-          WORK_DIR: ${{ steps.refs.outputs.work_dir }}
-        run: |
-          # The resolved tree supplies the board's pinned DarwinBoot packer.
-          export PYTHONPATH="$PWD/$WORK_DIR/tree/drivers/DarwinBoot/Test"
-          seed="$WORK_DIR/runtime/data.dbr"
-          python3 UniXNU/scripts/seed-data-grow.py --gib 460 "$seed" "$WORK_DIR/runtime/data-460.dbr"
-          mv "$WORK_DIR/runtime/data-460.dbr" "$seed"
-
       - name: Build images
         id: build-images
         working-directory: device
@@ -350,53 +332,39 @@ jobs:
           subprocess.run(['./unixnu', 'build', 'userdata', '--os', 'macos-27', *objects], check=True)
           PY
 
-      - name: Stage device artifacts
+      - name: Package the sleep-charge boot image for the local recipient
         env:
-          BUILD_ROOT_STORAGE: ${{ inputs.root_storage }}
           WORK_DIR: ${{ steps.refs.outputs.work_dir }}
         run: |
-          mkdir -p artifacts
-          cp "$WORK_DIR"/boot/boot*.img "$WORK_DIR/payload/payload.img" "$WORK_DIR/kernel/kernel.macho" "$WORK_DIR/package.manifest.json" artifacts/
-          [ -f "$WORK_DIR/runtime/data.dbr" ] && cp "$WORK_DIR/runtime/data.dbr" artifacts/
-          if [ "$BUILD_ROOT_STORAGE" = true ] && [ -f "$WORK_DIR/userdata/userdata-root.img" ]; then
-            cp "$WORK_DIR/userdata/userdata-root.json" artifacts/
-            if [ '${{ inputs.expand_512gb }}' = true ] && python3 -c 'import json; print(json.load(open("artifacts/userdata-root.json"))["image_sha256"])' | grep -qx 35b1c581c7074c626b4b3750af93901a988425e42671f1aaeafd7fd6e13de199; then
-              echo "Reuse userdata-root.img from run 52453587510 (same SHA-256)." > artifacts/ROOT-IMAGE.txt
-            else
-              zstd -T0 -3 --sparse "$WORK_DIR/userdata/userdata-root.img" -o artifacts/userdata-root.img.zst
-            fi
-          fi
+          cmp "$RUNNER_TEMP/installed/data.dbr" "$WORK_DIR/runtime/data.dbr"
+          python3 - "$WORK_DIR" "$RUNNER_TEMP/installed" <<'PY'
+          import json, sys
+          from pathlib import Path
+          work, old = map(Path, sys.argv[1:])
+          root = json.loads((work / "userdata/userdata-root.json").read_text())
+          if root["image_sha256"] != json.loads((old / "userdata-root.json").read_text())["image_sha256"]:
+              raise SystemExit("Charge build does not match installed root")
+          kernel = (work / "kernel/kernel.macho").read_bytes()
+          if root["image_sha256"] != "35b1c581c7074c626b4b3750af93901a988425e42671f1aaeafd7fd6e13de199":
+              raise SystemExit("Unexpected root storage identity")
+          for name in (b"unixnu_aks_501", b"unixnu_slot_a", b"unixnu_boot_gpt"):
+              if name + b"\0" in kernel:
+                  raise SystemExit(f"Unexpected maintenance interface: {name!r}")
+          PY
+          mkdir -p artifacts "$RUNNER_TEMP/charge"
+          cp "$WORK_DIR/boot/boot-12gb.img" "$RUNNER_TEMP/charge/boot-12gb-menu5-charge.img"
+          cp "$WORK_DIR/package.manifest.json" "$WORK_DIR/payload/payload.json" "$WORK_DIR/userdata/userdata-root.json" "$RUNNER_TEMP/charge/"
+          zip -0j "$RUNNER_TEMP/charge.zip" "$RUNNER_TEMP/charge/"*
+          "$(brew --prefix openssl@3)/bin/openssl" cms -encrypt -binary -aes-256-gcm -outform DER \
+            -recip device/package/charge-recipient.pem -keyopt rsa_padding_mode:oaep \
+            -in "$RUNNER_TEMP/charge.zip" -out artifacts/charge.zip.cms
 
       - uses: actions/upload-artifact@v4
         with:
-          name: sheng-macos-27-${{ inputs.page_size }}${{ inputs.expand_512gb && '-460gib' || '' }}
-          path: artifacts/
+          name: sheng-macos-27-16k-460gib-charge
+          path: artifacts/charge.zip.cms
           compression-level: 0
           retention-days: 1
-
-      - uses: actions/upload-artifact@v4
-        if: failure()
-        with:
-          name: build-logs-${{ inputs.page_size }}
-          path: |
-            UniXNU/out/sheng/*/*/logs/*.log
-            UniXNU/out/sheng/*/*/tree/build/native-metal/*.log
-            UniXNU/out/sheng/*/*/tree/build/sheng-source-storage/*.log
-            UniXNU/out/sheng/*/*/tree/build/sheng-source-storage/*.command.json
-          retention-days: 1
-
-      - name: Save build inputs
-        if: always() && !inputs.expand_512gb && steps.build-images.outcome == 'success' && steps.build-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          key: sheng-macos27-nativemetal-v2-${{ inputs.page_size }}-${{ runner.os }}-${{ github.run_id }}
-          path: |
-            UniXNU/out/feeds
-            NativeMetal/target
-            ${{ steps.refs.outputs.work_dir }}/tree/build/native-metal
-            ${{ steps.refs.outputs.work_dir }}/runtime/data.dbr
-            device/drivers/Ath12kWifi/deps
-            device/.cache/firmware
 
       - name: Save kernel compile records
         if: always() && steps.build-images.outcome == 'success' && steps.kernel-cache.outputs.cache-hit != 'true'
