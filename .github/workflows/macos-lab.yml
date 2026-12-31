@@ -66,6 +66,12 @@ jobs:
           path: device
           submodules: recursive
 
+      - name: Require an existing desktop session for Touch ID
+        working-directory: device/drivers/NativeTouchID
+        run: |
+          test "$(git rev-parse HEAD)" = efd6177d0dc3057c9be8e8e601cdad8f61c10648
+          git apply ../../package/TouchIDSession.patch
+
       - name: Resolve refs and build target
         id: refs
         env:
@@ -332,7 +338,7 @@ jobs:
           subprocess.run(['./unixnu', 'build', 'userdata', '--os', 'macos-27', *objects], check=True)
           PY
 
-      - name: Package the sleep-charge boot image for the local recipient
+      - name: Package the session-gated Touch ID and sleep-charge boot image for the local recipient
         env:
           WORK_DIR: ${{ steps.refs.outputs.work_dir }}
         run: |
@@ -352,17 +358,17 @@ jobs:
                   raise SystemExit(f"Unexpected maintenance interface: {name!r}")
           PY
           mkdir -p artifacts "$RUNNER_TEMP/charge"
-          cp "$WORK_DIR/boot/boot-12gb.img" "$RUNNER_TEMP/charge/boot-12gb-menu5-charge.img"
+          cp "$WORK_DIR/boot/boot-12gb.img" "$RUNNER_TEMP/charge/boot-12gb-menu5-session.img"
           cp "$WORK_DIR/package.manifest.json" "$WORK_DIR/payload/payload.json" "$WORK_DIR/userdata/userdata-root.json" "$RUNNER_TEMP/charge/"
           zip -0j "$RUNNER_TEMP/charge.zip" "$RUNNER_TEMP/charge/"*
           "$(brew --prefix openssl@3)/bin/openssl" cms -encrypt -binary -aes-256-gcm -outform DER \
             -recip device/package/charge-recipient.pem -keyopt rsa_padding_mode:oaep \
-            -in "$RUNNER_TEMP/charge.zip" -out artifacts/charge.zip.cms
+            -in "$RUNNER_TEMP/charge.zip" -out artifacts/session.zip.cms
 
       - uses: actions/upload-artifact@v4
         with:
-          name: sheng-macos-27-16k-460gib-charge
-          path: artifacts/charge.zip.cms
+          name: sheng-macos-27-16k-460gib-session
+          path: artifacts/session.zip.cms
           compression-level: 0
           retention-days: 1
 

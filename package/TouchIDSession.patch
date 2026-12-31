@@ -1,0 +1,64 @@
+diff --git a/sheng_biometricd.m b/sheng_biometricd.m
+--- a/sheng_biometricd.m
++++ b/sheng_biometricd.m
+@@ -123,6 +123,17 @@
+     return (uint32_t)v;
+ }
+ 
++/* A cold login needs the password to open login.keychain and AKS.
++ * The console stays owned by the signed-in user on the lock screen.
++ * Never accept a match at loginwindow or if ownership is unavailable. */
++static bool sheng_console_session(uint32_t uid)
++{
++    struct stat console;
++    return uid >= 501 && uid == sheng_owner_uid() &&
++           stat("/dev/console", &console) == 0 && S_ISCHR(console.st_mode) &&
++           console.st_uid == uid;
++}
++
+ static pthread_mutex_t gDisplayLock = PTHREAD_MUTEX_INITIALIZER;
+ static pthread_cond_t gDisplayCond = PTHREAD_COND_INITIALIZER;
+ static BOOL gDisplayAsleep = NO;
+@@ -869,7 +880,8 @@
+         }
+         lockedOut = _bioLockedOut;
+     }
+-    bool unlockEnabled = _userUnlockEnabled && _sysUnlockEnabled && _sysBiometryEnabled;
++    bool unlockEnabled = _userUnlockEnabled && _sysUnlockEnabled && _sysBiometryEnabled &&
++                         sheng_console_session([self shengUserID]);
+     bool applePayEnabled = _userApplePayEnabled && _sysBiometryEnabled;
+     uint32_t state = sheng_sks_lockout_state(aks.ok, aks.flags, aks.backoff, lockedOut,
+                                              unlockEnabled, applePayEnabled);
+@@ -1505,9 +1517,14 @@
+ - (int)performMatchCommand:(BiometricMatchOperation *)op
+ {
+     if (op == nil) return EINVAL;
+-    uint64_t seq = atomic_fetch_add(&_activeSeq, 1) + 1;
+-    [self activateDeviceOperation:op];
+-    uint32_t uid = op.userID ? op.userID : [self shengUserID];
++    uint32_t uid = op.userID ? op.userID : [self shengUserID];
++    // loginwindow may request a credential match rather than op.forUnlock.
++    if (!sheng_console_session(uid)) {
++        TLOG("session guard: password login required");
++        return EACCES;
++    }
++    uint64_t seq = atomic_fetch_add(&_activeSeq, 1) + 1;
++    [self activateDeviceOperation:op];
+     BOOL forUnlock = op.forUnlock;
+     BOOL forCredentialSet = op.forCredentialSet;
+     BOOL isExtend = (op == _extendEnrollOp) && !forUnlock && !forCredentialSet;
+@@ -1706,6 +1723,14 @@
+                 __block BOOL shouldStop = stopOnSuccess;
+                 dispatch_sync(cmdQ, ^{
+                     if (atomic_load(&_activeSeq) != seq) { shouldStop = YES; return; }
++                    // A match can outlive its console session, especially across sleep.
++                    if (!sheng_console_session(uid)) {
++                        TLOG("session guard: discarded match after logout");
++                        shouldStop = YES;
++                        if (self->_currentOp == op) self->_currentOp = nil;
++                        [self finishInterruptedOperation:op];
++                        return;
++                    }
+                     BiometricKitIdentity *ident = [self identityForFid:matched_fid user:uid];
+                     uint8_t uuidBytes[16];
+                     memset(uuidBytes, 0, sizeof(uuidBytes));
