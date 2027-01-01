@@ -4,7 +4,9 @@
 #import <IOKit/ps/IOPSKeys.h>
 #import <IOKit/pwr_mgt/IOPMLib.h>
 
-static NSString *const ACEnabled = @"KeepAwakeOnAC";
+static NSString *const ACModeKey = @"ACMode";
+
+typedef NS_ENUM(NSInteger, ACMode) { ACAllowSleep, ACPreventIdle, ACBackground };
 
 typedef NS_ENUM(NSInteger, Supply) { Unknown, Adapter, Battery };
 
@@ -19,15 +21,25 @@ static Supply currentSupply(void) {
     return result;
 }
 
+static void setAssertion(IOPMAssertionID *token, BOOL enabled, CFStringRef type, CFStringRef reason) {
+    if (enabled == (*token != kIOPMNullAssertionID)) return;
+    IOPMAssertionID next = kIOPMNullAssertionID;
+    IOReturn result = enabled
+        ? IOPMAssertionCreateWithName(type, kIOPMAssertionLevelOn, reason, &next)
+        : IOPMAssertionRelease(*token);
+    if (result == kIOReturnSuccess) *token = next;
+    else NSLog(@"%@ %@ failed: 0x%x", enabled ? @"Request" : @"Release", type, result);
+}
+
 @interface ShengAwake : NSObject <NSApplicationDelegate, NSMenuDelegate> {
     NSStatusItem *_status;
-    NSMenuItem *_summary, *_ac;
-    NSMutableArray<NSMenuItem *> *_choices;
+    NSMenuItem *_summary, *_sleepNote, *_acHeader, *_batteryHeader;
+    NSMutableArray<NSMenuItem *> *_acChoices, *_choices;
     NSInteger _minutes;
     NSDate *_deadline;
     NSTimer *_expiry;
     CFRunLoopSourceRef _powerEvents;
-    IOPMAssertionID _assertion;
+    IOPMAssertionID _idle, _network;
 }
 - (void)refresh;
 @end
@@ -52,7 +64,11 @@ static NSMenuItem *noteItem(NSString *text) {
 
 @implementation ShengAwake
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
-    [NSUserDefaults.standardUserDefaults registerDefaults:@{ACEnabled: @YES}];
+    NSUserDefaults *prefs = NSUserDefaults.standardUserDefaults;
+    // 1.0 stored a Boolean. An absent preference meant idle prevention was on.
+    NSNumber *legacy = [prefs objectForKey:@"KeepAwakeOnAC"];
+    ACMode previous = legacy && !legacy.boolValue ? ACAllowSleep : ACPreventIdle;
+    [prefs registerDefaults:@{ACModeKey: @(previous)}];
     _status = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
     NSMenu *menu = [[NSMenu alloc] initWithTitle:@"Sheng Awake"];
     menu.autoenablesItems = NO;
@@ -60,12 +76,23 @@ static NSMenuItem *noteItem(NSString *text) {
     _summary = [menu addItemWithTitle:@"" action:nil keyEquivalent:@""];
     _summary.enabled = NO;
     [menu addItem:noteItem(@"屏幕仍按系统设置自动熄灭")];
-    [menu addItem:noteItem(@"按电源键仍可能让系统睡眠")];
+    _sleepNote = noteItem(@"");
+    [menu addItem:_sleepNote];
     [menu addItem:NSMenuItem.separatorItem];
-    _ac = [menu addItemWithTitle:@"接电时阻止自动睡眠" action:@selector(toggleAC:) keyEquivalent:@""];
-    _ac.target = self;
+    _acHeader = [NSMenuItem sectionHeaderWithTitle:@"接电时"];
+    [menu addItem:_acHeader];
+    _acChoices = [NSMutableArray array];
+    NSArray *acLabels = @[@"允许自动睡眠", @"阻止自动睡眠", @"保持后台在线"];
+    for (NSInteger mode = ACAllowSleep; mode <= ACBackground; ++mode) {
+        NSMenuItem *item = [menu addItemWithTitle:acLabels[mode] action:@selector(chooseAC:) keyEquivalent:@""];
+        item.tag = mode;
+        item.target = self;
+        [_acChoices addObject:item];
+    }
+    _acChoices[ACBackground].toolTip = @"仅接电时生效。熄屏后尽量维持远程连接，可能延迟手动睡眠。";
     [menu addItem:NSMenuItem.separatorItem];
-    [menu addItem:[NSMenuItem sectionHeaderWithTitle:@"使用电池时"]];
+    _batteryHeader = [NSMenuItem sectionHeaderWithTitle:@"使用电池时"];
+    [menu addItem:_batteryHeader];
     _choices = [NSMutableArray array];
     NSArray *labels = @[@"允许自动睡眠", @"阻止自动睡眠 1 小时", @"阻止自动睡眠 4 小时", @"阻止自动睡眠至退出登录"];
     const NSInteger minutes[] = {0, 60, 240, -1};
@@ -88,9 +115,8 @@ static NSMenuItem *noteItem(NSString *text) {
     [self refresh];
 }
 
-- (void)toggleAC:(NSMenuItem *)sender {
-    NSUserDefaults *prefs = NSUserDefaults.standardUserDefaults;
-    [prefs setBool:![prefs boolForKey:ACEnabled] forKey:ACEnabled];
+- (void)chooseAC:(NSMenuItem *)sender {
+    [NSUserDefaults.standardUserDefaults setInteger:sender.tag forKey:ACModeKey];
     [self refresh];
 }
 
@@ -125,24 +151,28 @@ static NSMenuItem *noteItem(NSString *text) {
         [self scheduleExpiry];
     }
     Supply supply = currentSupply();
-    BOOL ac = [NSUserDefaults.standardUserDefaults boolForKey:ACEnabled];
-    BOOL want = _powerEvents && ((supply == Adapter && ac) || (supply == Battery && _minutes != 0));
-    // Only hold our own idle-system assertion. Explicit sleep and display sleep remain available.
-    if (want && !_assertion) {
-        IOPMAssertionID token = kIOPMNullAssertionID;
-        IOReturn result = IOPMAssertionCreateWithName(kIOPMAssertPreventUserIdleSystemSleep,
-            kIOPMAssertionLevelOn, CFSTR("Sheng Awake"), &token);
-        if (result == kIOReturnSuccess) _assertion = token;
-        else NSLog(@"Cannot prevent idle sleep: 0x%x", result);
-    } else if (!want && _assertion) {
-        if (IOPMAssertionRelease(_assertion) == kIOReturnSuccess) _assertion = kIOPMNullAssertionID;
+    ACMode ac = [NSUserDefaults.standardUserDefaults integerForKey:ACModeKey];
+    BOOL wantIdle = _powerEvents && ((supply == Adapter && ac != ACAllowSleep) ||
+                                     (supply == Battery && _minutes != 0));
+    // DarkWake ignores idle prevention. Never carry the extra request onto battery.
+    BOOL wantNetwork = _powerEvents && supply == Adapter && ac == ACBackground;
+    setAssertion(&_idle, wantIdle, kIOPMAssertPreventUserIdleSystemSleep, CFSTR("Sheng Awake"));
+    setAssertion(&_network, wantNetwork, kIOPMAssertNetworkClientActive, CFSTR("Sheng Awake: AC remote access"));
+
+    _acHeader.title = supply == Adapter ? @"接电时（当前）" : @"接电时";
+    _batteryHeader.title = supply == Battery ? @"使用电池时（当前）" : @"使用电池时";
+    for (NSMenuItem *item in _acChoices) {
+        item.state = item.tag == ac ? NSControlStateValueOn : NSControlStateValueOff;
     }
-    _ac.state = ac ? NSControlStateValueOn : NSControlStateValueOff;
     for (NSMenuItem *item in _choices) {
         item.state = item.tag == _minutes ? NSControlStateValueOn : NSControlStateValueOff;
     }
     NSString *power = supply == Adapter ? @"已接电" : @"使用电池";
-    NSString *mode = _assertion ? @"阻止自动睡眠" : @"允许自动睡眠";
+    NSString *mode = _idle ? @"阻止自动睡眠" : @"允许自动睡眠";
+    if (_network) mode = @"保持后台唤醒";
+    NSString *note = _network ? @"熄屏后尽量维持连接，可能延迟手动睡眠" : @"短按电源键仍可能让系统睡眠";
+    _sleepNote.title = note;
+    _sleepNote.attributedTitle = styledMenuText(note, [NSFont systemFontOfSize:NSFont.smallSystemFontSize]);
     if (_deadline) {
         NSString *end = [NSDateFormatter localizedStringFromDate:_deadline dateStyle:NSDateFormatterNoStyle
                                                          timeStyle:NSDateFormatterShortStyle];
@@ -150,12 +180,16 @@ static NSMenuItem *noteItem(NSString *text) {
     }
     NSString *title = [NSString stringWithFormat:@"%@ · %@", power, mode];
     if (!_powerEvents || supply == Unknown) title = @"无法获取电源状态";
-    else if (want != (_assertion != 0)) title = @"无法切换防睡眠状态";
+    else if (wantNetwork && !_network) title = _idle ? @"后台唤醒失败 · 仅阻止自动睡眠" : @"后台唤醒失败";
+    else if (!wantNetwork && _network) title = @"未能解除后台唤醒";
+    else if (wantIdle != (_idle != 0)) title = @"无法切换防睡眠状态";
     _summary.title = title;
     _summary.attributedTitle = styledMenuText(title, [NSFont systemFontOfSize:NSFont.systemFontSize weight:NSFontWeightMedium]);
     _status.button.toolTip = title;
-    _status.button.image = [NSImage imageWithSystemSymbolName:_assertion ? @"cup.and.saucer.fill" : @"cup.and.saucer"
-                                   accessibilityDescription:title];
+    NSImage *image = _network ? [NSImage imageWithSystemSymbolName:@"cup.and.heat.waves.fill"
+                                           accessibilityDescription:title] : nil;
+    _status.button.image = image ?: [NSImage imageWithSystemSymbolName:(_idle || _network) ? @"cup.and.saucer.fill" : @"cup.and.saucer"
+                                             accessibilityDescription:title];
 }
 
 - (void)displayOff:(NSMenuItem *)sender {
@@ -168,7 +202,8 @@ static NSMenuItem *noteItem(NSString *text) {
 
 - (void)applicationWillTerminate:(NSNotification *)notification {
     [_expiry invalidate];
-    if (_assertion) IOPMAssertionRelease(_assertion);
+    if (_network) IOPMAssertionRelease(_network);
+    if (_idle) IOPMAssertionRelease(_idle);
     if (_powerEvents) {
         CFRunLoopSourceInvalidate(_powerEvents);
         CFRelease(_powerEvents);
