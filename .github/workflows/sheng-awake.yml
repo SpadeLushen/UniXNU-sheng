@@ -1,0 +1,32 @@
+name: Build Sheng Awake
+on:
+  push:
+    branches: [sheng-awake]
+    paths:
+      - 'package/ShengPowerAwake/**'
+      - '.github/workflows/sheng-awake.yml'
+permissions:
+  contents: read
+jobs:
+  app:
+    runs-on: macos-26-intel
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: package/ShengPowerAwake
+      - name: Build the arm64 menu app
+        run: |
+          mkdir -p ShengAwake.app/Contents/MacOS
+          cp package/ShengPowerAwake/Info.plist ShengAwake.app/Contents/
+          xcrun clang -arch arm64 -mmacosx-version-min=14.0 -O2 -fobjc-arc \
+            -framework Cocoa -framework IOKit package/ShengPowerAwake/ShengAwake.m \
+            -o ShengAwake.app/Contents/MacOS/ShengAwake
+          codesign --force --sign - --timestamp=none ShengAwake.app
+          ditto -c -k --keepParent ShengAwake.app ShengAwake-arm64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ShengAwake-arm64
+          path: ShengAwake-arm64.zip
+          retention-days: 1
