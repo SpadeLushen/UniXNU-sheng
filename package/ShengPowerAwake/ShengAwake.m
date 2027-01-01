@@ -35,9 +35,11 @@ static void setAssertion(IOPMAssertionID *token, BOOL enabled, CFStringRef type,
     else NSLog(@"%@ %@ failed: 0x%x", enabled ? @"Request" : @"Release", type, result);
 }
 
-@interface ShengAwake : NSObject <NSApplicationDelegate> {
+@interface ShengAwake : NSObject <NSApplicationDelegate, NSPopoverDelegate> {
     NSStatusItem *_status;
     NSPopover *_panel;
+    BOOL _displayOffRequested;
+    NSTimer *_displayOffTimer;
     NSTextField *_summary, *_acHeader, *_batteryHeader, *_acNote, *_batteryNote;
     NSArray<NSButton *> *_acChoices, *_choices;
     BatteryChoice _batteryChoice;
@@ -90,6 +92,11 @@ static NSArray<NSButton *> *modeButtons(NSArray<NSString *> *labels, id target, 
     _panel.contentViewController = content;
     _panel.contentSize = content.view.frame.size;
     _panel.behavior = NSPopoverBehaviorTransient;
+    _panel.delegate = self;
+    [NSWorkspace.sharedWorkspace.notificationCenter addObserver:self selector:@selector(cancelDisplayOff:)
+        name:NSWorkspaceScreensDidSleepNotification object:nil];
+    [NSWorkspace.sharedWorkspace.notificationCenter addObserver:self selector:@selector(cancelDisplayOff:)
+        name:NSWorkspaceWillSleepNotification object:nil];
     _powerEvents = IOPSNotificationCreateRunLoopSource(powerChanged, (__bridge void *)self);
     if (_powerEvents) CFRunLoopAddSource(CFRunLoopGetMain(), _powerEvents, kCFRunLoopCommonModes);
     [NSWorkspace.sharedWorkspace.notificationCenter addObserver:self selector:@selector(didWake:)
@@ -100,6 +107,7 @@ static NSArray<NSButton *> *modeButtons(NSArray<NSString *> *labels, id target, 
 }
 
 - (void)togglePanel:(NSStatusBarButton *)sender {
+    [self cancelDisplayOff:nil];
     if (_panel.shown) {
         [_panel performClose:sender];
         return;
@@ -193,8 +201,30 @@ static NSArray<NSButton *> *modeButtons(NSArray<NSString *> *labels, id target, 
                                              accessibilityDescription:title];
 }
 
+- (void)cancelDisplayOff:(NSNotification *)notification {
+    _displayOffRequested = NO;
+    [_displayOffTimer invalidate];
+    _displayOffTimer = nil;
+}
+
 - (void)displayOff:(NSButton *)sender {
+    if (_displayOffRequested || _displayOffTimer) return;
+    _displayOffRequested = YES;
     [_panel close];
+}
+
+- (void)popoverDidClose:(NSNotification *)notification {
+    if (!_displayOffRequested) return;
+    _displayOffRequested = NO;
+    // On sheng, input activity reached powerd up to 1.12 s after the tap.
+    // Let the closing animation and queued events finish before a single sleep request.
+    _displayOffTimer = [NSTimer scheduledTimerWithTimeInterval:1.2 target:self
+        selector:@selector(sleepDisplay:) userInfo:nil repeats:NO];
+}
+
+- (void)sleepDisplay:(NSTimer *)timer {
+    _displayOffTimer = nil;
+    if (_panel.shown) return;
     NSTask *task = [NSTask new];
     task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/pmset"];
     task.arguments = @[@"displaysleepnow"];
@@ -203,6 +233,7 @@ static NSArray<NSButton *> *modeButtons(NSArray<NSString *> *labels, id target, 
 }
 
 - (void)applicationWillTerminate:(NSNotification *)notification {
+    [self cancelDisplayOff:nil];
     [_expiry invalidate];
     if (_network) IOPMAssertionRelease(_network);
     if (_idle) IOPMAssertionRelease(_idle);
