@@ -294,7 +294,7 @@ jobs:
               raise SystemExit('Installed UUID binding failed')
           PY
 
-      - name: Build the display button kernel
+      - name: Build the backlight-gated touch kernel
         id: build-images
         working-directory: UniXNU
         env:
@@ -358,7 +358,7 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: sheng-macos-27-16k-460gib-button
+          name: sheng-macos-27-16k-460gib-touch
           path: artifacts/policy.zip.cms
           compression-level: 0
           retention-days: 1

@@ -28,6 +28,20 @@ static inline bool touch_lid_closed_word(uint32_t word) {return word == 1;}
 // The display driver's panel-off word (NativeLegacyDisplay.cpp): non-zero while the panel is powered off or blanked.
 static inline bool touch_panel_off_word(uint32_t word) {return word != 0;}
 
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+// A nonblank compositor frame can clear the logical panel-off flag while
+// both backlight channels are still gated. Do not mistake the zero mask
+// during backlight discovery for a successful BL_EN shutdown.
+extern volatile uint32_t native_backlight_bl_en[6] __attribute__((weak_import));
+static inline bool touch_backlight_off(void)
+{
+    return &native_backlight_bl_en &&
+           __atomic_load_n(&native_backlight_bl_en[0], __ATOMIC_ACQUIRE) != 0 &&
+           __atomic_load_n(&native_backlight_bl_en[3], __ATOMIC_ACQUIRE) != 0 &&
+           __atomic_load_n(&native_backlight_bl_en[5], __ATOMIC_ACQUIRE) == 0;
+}
+#endif
+
 // One touch frame: whether to publish it to HID. Active contacts always publish; the first zero-contact frame after
 // active contacts publishes once to deliver Tip-Up; subsequent idle zero-contact frames are suppressed.
 static inline bool touch_should_publish(int contacts, bool *had_contacts)

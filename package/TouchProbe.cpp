@@ -369,6 +369,7 @@ volatile bool gScriptedDown;
 // True when touch input should rest: keyboard cover closed (macOS) or display panel powered off/blanked (GopFramebuffer).
 static inline bool touchResting() {
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    if (touch_backlight_off()) return true;
     if (&native_keyboard_lid_closed &&
         touch_lid_closed_word(__atomic_load_n(&native_keyboard_lid_closed, __ATOMIC_ACQUIRE)))
         return true;
