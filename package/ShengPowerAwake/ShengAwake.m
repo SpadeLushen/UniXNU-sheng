@@ -3,10 +3,14 @@
 #import <IOKit/ps/IOPowerSources.h>
 #import <IOKit/ps/IOPSKeys.h>
 #import <IOKit/pwr_mgt/IOPMLib.h>
+#import "AwakePanel.h"
 
 static NSString *const ACModeKey = @"ACMode";
 
 typedef NS_ENUM(NSInteger, ACMode) { ACAllowSleep, ACPreventIdle, ACBackground };
+typedef NS_ENUM(NSInteger, BatteryChoice) {
+    BatteryAllowSleep, BatteryOneHour, BatteryFourHours, BatteryUntilLogout, BatteryBackground
+};
 
 typedef NS_ENUM(NSInteger, Supply) { Unknown, Adapter, Battery };
 
@@ -31,11 +35,12 @@ static void setAssertion(IOPMAssertionID *token, BOOL enabled, CFStringRef type,
     else NSLog(@"%@ %@ failed: 0x%x", enabled ? @"Request" : @"Release", type, result);
 }
 
-@interface ShengAwake : NSObject <NSApplicationDelegate, NSMenuDelegate> {
+@interface ShengAwake : NSObject <NSApplicationDelegate> {
     NSStatusItem *_status;
-    NSMenuItem *_summary, *_sleepNote, *_acHeader, *_batteryHeader;
-    NSMutableArray<NSMenuItem *> *_acChoices, *_choices;
-    NSInteger _minutes;
+    NSPopover *_panel;
+    NSTextField *_summary, *_acHeader, *_batteryHeader, *_acNote, *_batteryNote;
+    NSArray<NSButton *> *_acChoices, *_choices;
+    BatteryChoice _batteryChoice;
     NSDate *_deadline;
     NSTimer *_expiry;
     CFRunLoopSourceRef _powerEvents;
@@ -48,18 +53,14 @@ static void powerChanged(void *context) {
     @autoreleasepool { [(__bridge ShengAwake *)context refresh]; }
 }
 
-static NSAttributedString *styledMenuText(NSString *text, NSFont *font) {
-    return [[NSAttributedString alloc] initWithString:text attributes:@{
-        NSFontAttributeName: font,
-        NSForegroundColorAttributeName: NSColor.secondaryLabelColor,
-    }];
-}
-
-static NSMenuItem *noteItem(NSString *text) {
-    NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:text action:nil keyEquivalent:@""];
-    item.enabled = NO;
-    item.attributedTitle = styledMenuText(text, [NSFont systemFontOfSize:NSFont.smallSystemFontSize]);
-    return item;
+static NSArray<NSButton *> *modeButtons(NSArray<NSString *> *labels, id target, SEL action) {
+    NSMutableArray<NSButton *> *buttons = [NSMutableArray array];
+    for (NSString *label in labels) {
+        NSButton *button = [NSButton radioButtonWithTitle:label target:target action:action];
+        button.tag = buttons.count;
+        [buttons addObject:button];
+    }
+    return buttons;
 }
 
 @implementation ShengAwake
@@ -70,42 +71,25 @@ static NSMenuItem *noteItem(NSString *text) {
     ACMode previous = legacy && !legacy.boolValue ? ACAllowSleep : ACPreventIdle;
     [prefs registerDefaults:@{ACModeKey: @(previous)}];
     _status = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
-    NSMenu *menu = [[NSMenu alloc] initWithTitle:@"Sheng Awake"];
-    menu.autoenablesItems = NO;
-    menu.delegate = self;
-    _summary = [menu addItemWithTitle:@"" action:nil keyEquivalent:@""];
-    _summary.enabled = NO;
-    [menu addItem:noteItem(@"屏幕仍按系统设置自动熄灭")];
-    _sleepNote = noteItem(@"");
-    [menu addItem:_sleepNote];
-    [menu addItem:NSMenuItem.separatorItem];
-    _acHeader = [NSMenuItem sectionHeaderWithTitle:@"接电时"];
-    [menu addItem:_acHeader];
-    _acChoices = [NSMutableArray array];
-    NSArray *acLabels = @[@"允许自动睡眠", @"阻止自动睡眠", @"保持后台在线"];
-    for (NSInteger mode = ACAllowSleep; mode <= ACBackground; ++mode) {
-        NSMenuItem *item = [menu addItemWithTitle:acLabels[mode] action:@selector(chooseAC:) keyEquivalent:@""];
-        item.tag = mode;
-        item.target = self;
-        [_acChoices addObject:item];
-    }
-    _acChoices[ACBackground].toolTip = @"仅接电时生效。熄屏后尽量维持远程连接，可能延迟手动睡眠。";
-    [menu addItem:NSMenuItem.separatorItem];
-    _batteryHeader = [NSMenuItem sectionHeaderWithTitle:@"使用电池时"];
-    [menu addItem:_batteryHeader];
-    _choices = [NSMutableArray array];
-    NSArray *labels = @[@"允许自动睡眠", @"阻止自动睡眠 1 小时", @"阻止自动睡眠 4 小时", @"阻止自动睡眠至退出登录"];
-    const NSInteger minutes[] = {0, 60, 240, -1};
-    for (NSUInteger i = 0; i < labels.count; ++i) {
-        NSMenuItem *item = [menu addItemWithTitle:labels[i] action:@selector(chooseBattery:) keyEquivalent:@""];
-        item.tag = minutes[i];
-        item.target = self;
-        [_choices addObject:item];
-    }
-    [menu addItem:NSMenuItem.separatorItem];
-    [menu addItemWithTitle:@"立即关闭屏幕" action:@selector(displayOff:) keyEquivalent:@""].target = self;
-    [menu addItemWithTitle:@"退出 Sheng Awake" action:@selector(terminate:) keyEquivalent:@""].target = NSApp;
-    _status.menu = menu;
+    _status.button.target = self;
+    _status.button.action = @selector(togglePanel:);
+    _summary = [NSTextField labelWithString:@""];
+    _acHeader = [NSTextField labelWithString:@""];
+    _batteryHeader = [NSTextField labelWithString:@""];
+    _acNote = [NSTextField labelWithString:@""];
+    _batteryNote = [NSTextField labelWithString:@""];
+    _acChoices = modeButtons(@[@"允许自动睡眠", @"阻止自动睡眠", @"保持后台在线"], self, @selector(chooseAC:));
+    _choices = modeButtons(@[@"允许自动睡眠", @"阻止自动睡眠 1 小时", @"阻止自动睡眠 4 小时",
+                             @"阻止自动睡眠至退出登录", @"保持后台在线"], self, @selector(chooseBattery:));
+    NSButton *off = [NSButton buttonWithTitle:@"立即关闭屏幕" target:self action:@selector(displayOff:)];
+    NSButton *quit = [NSButton buttonWithTitle:@"退出 Sheng Awake" target:NSApp action:@selector(terminate:)];
+    NSViewController *content = [NSViewController new];
+    content.view = makeAwakePanel(_summary, _acHeader, _acChoices, _acNote,
+                                  _batteryHeader, _choices, _batteryNote, off, quit);
+    _panel = [NSPopover new];
+    _panel.contentViewController = content;
+    _panel.contentSize = content.view.frame.size;
+    _panel.behavior = NSPopoverBehaviorTransient;
     _powerEvents = IOPSNotificationCreateRunLoopSource(powerChanged, (__bridge void *)self);
     if (_powerEvents) CFRunLoopAddSource(CFRunLoopGetMain(), _powerEvents, kCFRunLoopCommonModes);
     [NSWorkspace.sharedWorkspace.notificationCenter addObserver:self selector:@selector(didWake:)
@@ -115,14 +99,28 @@ static NSMenuItem *noteItem(NSString *text) {
     [self refresh];
 }
 
-- (void)chooseAC:(NSMenuItem *)sender {
+- (void)togglePanel:(NSStatusBarButton *)sender {
+    if (_panel.shown) {
+        [_panel performClose:sender];
+        return;
+    }
+    [self refresh];
+    [NSApp activate];
+    [_panel showRelativeToRect:sender.bounds ofView:sender preferredEdge:NSRectEdgeMinY];
+}
+
+- (void)chooseAC:(NSButton *)sender {
     [NSUserDefaults.standardUserDefaults setInteger:sender.tag forKey:ACModeKey];
     [self refresh];
 }
 
-- (void)chooseBattery:(NSMenuItem *)item {
-    _minutes = item.tag;
-    _deadline = _minutes > 0 ? [NSDate dateWithTimeIntervalSinceNow:60 * _minutes] : nil;
+- (void)chooseBattery:(NSButton *)item {
+    _batteryChoice = item.tag;
+    _deadline = nil;
+    if (_batteryChoice == BatteryOneHour || _batteryChoice == BatteryFourHours) {
+        NSInteger hours = _batteryChoice == BatteryOneHour ? 1 : 4;
+        _deadline = [NSDate dateWithTimeIntervalSinceNow:3600 * hours];
+    }
     [self scheduleExpiry];
     [self refresh];
 }
@@ -142,49 +140,52 @@ static NSMenuItem *noteItem(NSString *text) {
     [self refresh];
 }
 
-- (void)menuWillOpen:(NSMenu *)menu { [self refresh]; }
-
 - (void)refresh {
     if (_deadline && _deadline.timeIntervalSinceNow <= 0) {
-        _minutes = 0;
+        _batteryChoice = BatteryAllowSleep;
         _deadline = nil;
         [self scheduleExpiry];
     }
     Supply supply = currentSupply();
     ACMode ac = [NSUserDefaults.standardUserDefaults integerForKey:ACModeKey];
     BOOL wantIdle = _powerEvents && ((supply == Adapter && ac != ACAllowSleep) ||
-                                     (supply == Battery && _minutes != 0));
-    // DarkWake ignores idle prevention. Never carry the extra request onto battery.
-    BOOL wantNetwork = _powerEvents && supply == Adapter && ac == ACBackground;
+                                     (supply == Battery && _batteryChoice != BatteryAllowSleep));
+    // The network request is independent of the idle timer and never implies connectivity.
+    BOOL wantNetwork = _powerEvents && ((supply == Adapter && ac == ACBackground) ||
+                                        (supply == Battery && _batteryChoice == BatteryBackground));
     setAssertion(&_idle, wantIdle, kIOPMAssertPreventUserIdleSystemSleep, CFSTR("Sheng Awake"));
-    setAssertion(&_network, wantNetwork, kIOPMAssertNetworkClientActive, CFSTR("Sheng Awake: AC remote access"));
+    setAssertion(&_network, wantNetwork, kIOPMAssertNetworkClientActive, CFSTR("Sheng Awake: remote access"));
 
-    _acHeader.title = supply == Adapter ? @"接电时（当前）" : @"接电时";
-    _batteryHeader.title = supply == Battery ? @"使用电池时（当前）" : @"使用电池时";
-    for (NSMenuItem *item in _acChoices) {
+    _acHeader.stringValue = supply == Adapter ? @"接电时 · 当前" : @"接电时 · 预设";
+    _batteryHeader.stringValue = supply == Battery ? @"使用电池时 · 当前" : @"使用电池时 · 预设";
+    for (NSButton *item in _acChoices) {
         item.state = item.tag == ac ? NSControlStateValueOn : NSControlStateValueOff;
     }
-    for (NSMenuItem *item in _choices) {
-        item.state = item.tag == _minutes ? NSControlStateValueOn : NSControlStateValueOff;
+    for (NSButton *item in _choices) {
+        item.state = item.tag == _batteryChoice ? NSControlStateValueOn : NSControlStateValueOff;
+    }
+    NSString *automatic = @"屏幕和系统都按原有设置休眠。";
+    NSString *idleOnly = @"屏幕照常熄灭。短按电源键仍可能让系统睡眠。";
+    _acNote.stringValue = ac == ACBackground ? @"熄屏后尽量维持连接，可能延迟手动睡眠。"
+                                            : (ac == ACPreventIdle ? idleOnly : automatic);
+    if (_batteryChoice == BatteryBackground) {
+        _batteryNote.stringValue = @"更耗电，退出应用后结束。电源键仍可能断网，建议用「立即关闭屏幕」。";
+    } else if (_deadline) {
+        NSString *end = [NSDateFormatter localizedStringFromDate:_deadline dateStyle:NSDateFormatterNoStyle
+                                                         timeStyle:NSDateFormatterShortStyle];
+        _batteryNote.stringValue = [NSString stringWithFormat:@"计时至 %@，接电时也计时。\n屏幕照常熄灭，电源键仍可能让系统睡眠。", end];
+    } else {
+        _batteryNote.stringValue = _batteryChoice == BatteryAllowSleep ? automatic : idleOnly;
     }
     NSString *power = supply == Adapter ? @"已接电" : @"使用电池";
     NSString *mode = _idle ? @"阻止自动睡眠" : @"允许自动睡眠";
     if (_network) mode = @"保持后台唤醒";
-    NSString *note = _network ? @"熄屏后尽量维持连接，可能延迟手动睡眠" : @"短按电源键仍可能让系统睡眠";
-    _sleepNote.title = note;
-    _sleepNote.attributedTitle = styledMenuText(note, [NSFont systemFontOfSize:NSFont.smallSystemFontSize]);
-    if (_deadline) {
-        NSString *end = [NSDateFormatter localizedStringFromDate:_deadline dateStyle:NSDateFormatterNoStyle
-                                                         timeStyle:NSDateFormatterShortStyle];
-        mode = [mode stringByAppendingFormat:@" · 电池定时至 %@", end];
-    }
     NSString *title = [NSString stringWithFormat:@"%@ · %@", power, mode];
     if (!_powerEvents || supply == Unknown) title = @"无法获取电源状态";
     else if (wantNetwork && !_network) title = _idle ? @"后台唤醒失败 · 仅阻止自动睡眠" : @"后台唤醒失败";
     else if (!wantNetwork && _network) title = @"未能解除后台唤醒";
     else if (wantIdle != (_idle != 0)) title = @"无法切换防睡眠状态";
-    _summary.title = title;
-    _summary.attributedTitle = styledMenuText(title, [NSFont systemFontOfSize:NSFont.systemFontSize weight:NSFontWeightMedium]);
+    _summary.stringValue = title;
     _status.button.toolTip = title;
     NSImage *image = _network ? [NSImage imageWithSystemSymbolName:@"cup.and.heat.waves.fill"
                                            accessibilityDescription:title] : nil;
@@ -192,7 +193,8 @@ static NSMenuItem *noteItem(NSString *text) {
                                              accessibilityDescription:title];
 }
 
-- (void)displayOff:(NSMenuItem *)sender {
+- (void)displayOff:(NSButton *)sender {
+    [_panel close];
     NSTask *task = [NSTask new];
     task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/pmset"];
     task.arguments = @[@"displaysleepnow"];
