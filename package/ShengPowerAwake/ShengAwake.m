@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 #import <Cocoa/Cocoa.h>
+#import <errno.h>
+#import <sys/sysctl.h>
 #import <IOKit/ps/IOPowerSources.h>
 #import <IOKit/ps/IOPSKeys.h>
 #import <IOKit/pwr_mgt/IOPMLib.h>
@@ -104,6 +106,44 @@ static NSArray<NSButton *> *modeButtons(NSArray<NSString *> *labels, id target, 
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(didWake:)
         name:NSSystemClockDidChangeNotification object:nil];
     [self refresh];
+    [self listenForDisplayTaps];
+}
+
+// Only the matching sheng kernel exposes this one-reader, read-only interface.
+// It blocks until release, interruption or timeout. Never block the UI thread.
+- (void)listenForDisplayTaps {
+    [NSThread detachNewThreadWithBlock:^{
+        for (;;) {
+            uint64_t event = 0;
+            size_t size = sizeof(event);
+            if (sysctlbyname("kern.unixnu_display_tap", &event, &size, NULL, 0) != 0) {
+                int error = errno;
+                if (error == EINTR) continue;
+                if (error == EBUSY) {
+                    // An older copy can still be running briefly during replacement.
+                    [NSThread sleepForTimeInterval:2];
+                    continue;
+                }
+                if (error != ENOENT && error != ENOTSUP)
+                    NSLog(@"Display tap listener unavailable: %d", error);
+                return;
+            }
+            if (size != sizeof(event)) return;
+            if (event != 1) continue;
+            @autoreleasepool {
+                NSDate *received = [NSDate date];
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (received.timeIntervalSinceNow < -1.0) return;
+                    if (self->_panel.shown) {
+                        [self displayOff:nil];
+                    } else if (!self->_displayOffTimer && !self->_displayOffRequested) {
+                        // The driver consumed the entire press; no keyboard up will follow.
+                        [self sleepDisplay:nil];
+                    }
+                });
+            }
+        }
+    }];
 }
 
 - (void)togglePanel:(NSStatusBarButton *)sender {
