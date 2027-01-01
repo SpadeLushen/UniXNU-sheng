@@ -305,7 +305,7 @@ jobs:
               raise SystemExit('Installed UUID binding failed')
           PY
 
-      - name: Build the touch kernel with manual A/B success confirmation
+      - name: Build the lid-aware kernel with manual A/B success confirmation
         id: build-images
         working-directory: UniXNU
         env:
@@ -349,6 +349,8 @@ jobs:
               raise SystemExit('Wrong kernel or volume')
           if not all(name in data for name in (b'unixnu_display_tap', b'unixnu_sleep_power', b'sheng display key')):
               raise SystemExit('Missing display key or power telemetry')
+          if b'unixnu_lid_background\0' not in data:
+              raise SystemExit('Missing macOS lid lease')
           if any(name in data for name in (b'unixnu_aks_501', b'unixnu_slot_a', b'unixnu_slot_b')):
               raise SystemExit('Unexpected device-specific maintenance interface')
           for name in (b'unixnu_boot_gpt', b'unixnu_boot_slot', b'_native_ufs_boot_slot_action'):
@@ -372,7 +374,7 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: sheng-macos-27-16k-460gib-slot-ab
+          name: sheng-macos-27-16k-460gib-lid
           path: artifacts/policy.zip.cms
           compression-level: 0
           retention-days: 1

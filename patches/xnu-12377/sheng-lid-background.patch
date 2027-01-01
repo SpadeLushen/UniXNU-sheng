@@ -1,0 +1,132 @@
+diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
+--- a/iokit/Kernel/IOPMrootDomain.cpp
++++ b/iokit/Kernel/IOPMrootDomain.cpp
+@@ -65,6 +65,8 @@
+ #include <console/video_console.h>
+ #include <sys/syslog.h>
+ #include <sys/sysctl.h>
++#include <sys/kauth.h>
++#include <sys/proc.h>
+ #include <sys/vnode.h>
+ #include <sys/vnode_internal.h>
+ #include <sys/fcntl.h>
+@@ -1295,6 +1297,89 @@
+ SYSCTL_QUAD(_kern, OID_AUTO, useractive_abs_time, CTLFLAG_RD | CTLFLAG_LOCKED, &gUserActiveAbsTime, "");
+ SYSCTL_QUAD(_kern, OID_AUTO, userinactive_abs_time, CTLFLAG_RD | CTLFLAG_LOCKED, &gUserInactiveAbsTime, "");
+ 
++#if defined(__arm64__) && defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
++// This board has a single interactive user. The app renews only while both
++// background assertions are held. No persistent flag and no synthetic lid events.
++static IOLock *gShengLidLock;
++static thread_call_t gShengLidTimer;
++static uint64_t gShengLidUntil;
++static int gShengLidOwner;
++
++static bool
++shengLidBackground(void)
++{
++	return mach_continuous_time() < os_atomic_load(&gShengLidUntil, acquire);
++}
++
++static void
++shengLidExpired(thread_call_param_t, thread_call_param_t)
++{
++	IOLockLock(gShengLidLock);
++	bool expired = gShengLidOwner && !shengLidBackground();
++	if (expired) {
++		gShengLidOwner = 0;
++		os_atomic_store(&gShengLidUntil, 0, release);
++	}
++	IOLockUnlock(gShengLidLock);
++	if (expired) {
++		gRootDomain->receivePowerNotification(kLocalEvalClamshellCommand);
++	}
++}
++
++static int
++sysctl_sheng_lid SYSCTL_HANDLER_ARGS
++{
++	if (kauth_cred_getuid(kauth_cred_get()) != 501) {
++		return EPERM;
++	}
++	if (!gShengLidLock || !gShengLidTimer || !gRootDomain) {
++		return ENOTSUP;
++	}
++	int value = shengLidBackground() ? 1 : 0;
++	if (req->newptr && req->newlen != sizeof(value)) {
++		return EINVAL;
++	}
++	int error = sysctl_handle_int(oidp, &value, 0, req);
++	if (error || !req->newptr) {
++		return error;
++	}
++	if (value != 0 && value != 1) {
++		return EINVAL;
++	}
++
++	const int caller = proc_selfpid();
++	IOLockLock(gShengLidLock);
++	if (gShengLidOwner && gShengLidOwner != caller && shengLidBackground()) {
++		IOLockUnlock(gShengLidLock);
++		return EBUSY;
++	}
++	bool released = !value && gShengLidOwner;
++	if (value) {
++		uint64_t duration;
++		nanoseconds_to_absolutetime(60ULL * NSEC_PER_SEC, &duration);
++		gShengLidOwner = caller;
++		os_atomic_store(&gShengLidUntil, mach_continuous_time() + duration, release);
++		thread_call_enter_delayed(gShengLidTimer, mach_absolute_time() + duration);
++	} else if (released) {
++		gShengLidOwner = 0;
++		os_atomic_store(&gShengLidUntil, 0, release);
++		thread_call_cancel(gShengLidTimer);
++	}
++	IOLockUnlock(gShengLidLock);
++	// Re-evaluate the real lid on the PM queue, including release while closed.
++	if (released) {
++		gRootDomain->receivePowerNotification(kLocalEvalClamshellCommand);
++	}
++	return 0;
++}
++
++static SYSCTL_PROC(_kern, OID_AUTO, unixnu_lid_background,
++    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++    NULL, 0, sysctl_sheng_lid, "I", "Sheng Awake lid lease");
++#else
++static inline bool shengLidBackground(void) { return false; }
++#endif
++
+ static int
+ sysctl_willshutdown SYSCTL_HANDLER_ARGS
+ {
+@@ -1790,6 +1875,10 @@
+ 	settingsCtrlLock = IOLockAlloc();
+ 	wakeEventLock = IOLockAlloc();
+ 	gHaltLogLock = IOLockAlloc();
++#if defined(__arm64__) && defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
++	gShengLidLock = IOLockAlloc();
++	gShengLidTimer = thread_call_allocate(shengLidExpired, NULL);
++#endif
+ 	setPMRootDomain(this);
+ 
+ 	extraSleepTimer = thread_call_allocate(
+@@ -4597,7 +4686,7 @@
+ bool
+ IOPMrootDomain::shouldSleepOnClamshellClosed( void )
+ {
+-	if (!clamshellExists) {
++	if (!clamshellExists || (!lowBatteryCondition && !thermalEmergencyState && shengLidBackground())) {
+ 		return false;
+ 	}
+ 
+@@ -9333,7 +9422,8 @@
+ 		DLOG("DarkWake: sleepASAP %d, clamshell closed %d, disabled %d/%x, desktopMode %d, ac %d\n",
+ 		    darkWakeToSleepASAP, clamshellClosed, clamshellDisabled, clamshellSleepDisableMask, desktopMode, acAdaptorConnected);
+ 		if (darkWakeToSleepASAP ||
+-		    (clamshellClosed && !(desktopMode && acAdaptorConnected))) {
++		    (clamshellClosed && !(desktopMode && acAdaptorConnected) &&
++		    (lowBatteryCondition || thermalEmergencyState || !shengLidBackground()))) {
+ 			uint32_t newSleepReason;
+ 
+ 			if (CAP_HIGHEST(kIOPMSystemCapabilityGraphics)) {
