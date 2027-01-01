@@ -347,6 +347,63 @@ extern volatile int32_t native_charger_stats[16] __attribute__((weak_import));
 extern volatile int32_t native_charger_auth_stats[32] __attribute__((weak_import));
 extern volatile int32_t native_charge_thermal_stats[16] __attribute__((weak_import));
 extern volatile uint32_t native_usb_stats[54] __attribute__((weak_import));
+// A size query or an ordinary sysctl dump must never arm or block the key.
+extern int sheng_wait_display_tap(void) __attribute__((weak_import));
+static int unixnu_display_tap SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (!&sheng_wait_display_tap) return ENOTSUP;
+  if (req->newptr || kauth_cred_getuid(kauth_cred_get()) != 501) return EPERM;
+  uint64_t event = 0;
+  if (req->oldptr) {
+    if (req->oldlen != sizeof(event)) return EINVAL;
+    int state = sheng_wait_display_tap();
+    if (state < 0) return EBUSY;
+    event = (uint64_t)state;
+  }
+  return SYSCTL_OUT(req, &event, sizeof(event));
+}
+static const char d_tap[] BDE_DC = "Wait for a display-only power tap";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_display_tap, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_MASKED,
+            NULL, 0, unixnu_display_tap, "S", d_tap);
+
+extern uint32_t sheng_power_samples[64][21] __attribute__((weak_import));
+static int unixnu_sleep_power SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (!&sheng_power_samples) return ENOTSUP;
+  const size_t cap = 64 * 256 + 256;
+  char *text = IOMallocData(cap);
+  if (!text) return ENOMEM;
+  static const char header[] BDE_DC =
+    "seq sec phase cycle pct mV flags raw g1 full1 g2 full2 temp uA usb usb_mV usb_mA status charger level errors\n";
+  static const char format[] BDE_DC =
+    "%u %u %u %u %d %d %x %d %d %d %d %d %d %d %d %d %d %d %x %x %x\n";
+  size_t at = sizeof(header) - 1;
+  memcpy(text, header, sizeof(header));
+  for (unsigned i = 0; i < 64; ++i) {
+    uint32_t *row = sheng_power_samples[i];
+    const uint32_t seq = __atomic_load_n(row, __ATOMIC_ACQUIRE);
+    if (!seq) continue;
+    int32_t a[20];
+    for (unsigned j = 0; j < 20; ++j) a[j] = (int32_t)__atomic_load_n(row + 1 + j, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    if (seq != __atomic_load_n(row, __ATOMIC_ACQUIRE)) continue;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wformat-nonliteral"
+    int n = snprintf(text + at, cap - at, format, seq, a[0], a[1], a[2], a[3], a[4], a[5],
+                     a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15],
+                     a[16], a[17], a[18], a[19]);
+#pragma clang diagnostic pop
+    if (n <= 0 || (size_t)n >= cap - at) break;
+    at += (size_t)n;
+  }
+  const int error = SYSCTL_OUT(req, text, at + 1);
+  IOFreeData(text, cap);
+  return error;
+}
+static const char d_sleep_power[] BDE_DC = "Battery snapshots: 1 periodic 2 sleep 3 wake cache 4 next publication";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_sleep_power, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_sleep_power, "A", d_sleep_power);
+
 static int unixnu_charger_diag SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
   char text[1536];

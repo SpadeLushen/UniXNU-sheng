@@ -25,6 +25,8 @@ extern "C" {
 extern "C" void native_aks_query_keybag_state(bool *, bool *, uint32_t *, uint32_t *) __attribute__((weak_import));
 extern "C" int native_aks_keybag_locked_fast(void) __attribute__((weak_import));
 extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
+extern volatile uint32_t native_backlight_bl_en[6] __attribute__((weak_import));
+extern volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
 #endif
 
 extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
@@ -189,26 +191,42 @@ bool setup() {
     return true;
 }
 
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+// One interruptible reader, no persistent routing setting. Only a waiting
+// session can take a display-only tap; otherwise loginwindow owns the key.
+enum : uint32_t { Absent, Listening, DisplayOff };
+uint32_t displayRequest;
+bool displayDark() {
+    // Like sheng#373: compositor submissions can clear the blank hint while
+    // the physical backlight gate remains closed.
+    if (&native_backlight_bl_en && __atomic_load_n(&native_backlight_bl_en[0], __ATOMIC_ACQUIRE) &&
+        !__atomic_load_n(&native_backlight_bl_en[5], __ATOMIC_ACQUIRE)) return true;
+    return &native_legacy_panel_off && __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE);
+}
+bool platformSleeping() {
+    return &sheng_system_sleeping && __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE);
+}
+#endif
+
 void buttonsThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "buttons");
     if (!setup()) return;
     uint32_t seen = gEvents, last = 0;
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-    // macOS loginwindow ignores a power button press shorter than its 350 ms debounce; hold a brief tap to 420 ms so a short press sleeps.
-    uint64_t powerHoldUntil = 0, powerHoldDelta = 0;
-    nanoseconds_to_absolutetime(420ull * NSEC_PER_MSEC, &powerHoldDelta);
-    // loginwindow disables hotkeys while the lock screen is up and ignores the power key event as a locked-screen poweroff.
-    // When the keybag is locked and the panel is still on, sleep on release directly; with the panel off keep the HID path so
-    // the power key wakes the display.
+    enum class Key { Idle, Wake, Tap, LockedSleep, Native };
+    Key key = Key::Idle;
     bool physicalPowerDown = false;
-    bool lockScreenPowerSleep = false;
+    uint64_t tapDeadline = 0, tapDelta = 0, powerHoldUntil = 0, powerHoldDelta = 0;
+    nanoseconds_to_absolutetime(550ull * NSEC_PER_MSEC, &tapDelta);
+    // Preserve loginwindow's 350 ms minimum duration for native HID presses.
+    nanoseconds_to_absolutetime(420ull * NSEC_PER_MSEC, &powerHoldDelta);
 #endif
     for (;;) {
         uint32_t mask = pressed();
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
         const bool physicalPower = (mask & kReportPower) != 0;
-        const bool physicalPowerPressed = physicalPower && !physicalPowerDown;
-        const bool physicalPowerReleased = !physicalPower && physicalPowerDown;
+        const bool pressedNow = physicalPower && !physicalPowerDown;
+        const bool releasedNow = !physicalPower && physicalPowerDown;
         physicalPowerDown = physicalPower;
         if (__atomic_exchange_n(&gWakeUserActive, 0, __ATOMIC_ACQ_REL)) {
             if (IOPMrootDomain *root = IOService::getPMRootDomain()) root->requestUserActive(root, "sheng power key");
@@ -219,38 +237,45 @@ void buttonsThread(void *, wait_result_t) {
             if (!sheng_sleep_swallow(&swallow, (mask & kReportPower) != 0)) mask &= ~kReportPower;
             __atomic_store_n(&gSwallowPower, swallow, __ATOMIC_RELEASE);
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-            powerHoldUntil = 0;
-            lockScreenPowerSleep = false;
+            key = Key::Idle;
+            powerHoldUntil = tapDeadline = 0;
 #endif
         }
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-        if (!swallow) {
-            if (physicalPowerPressed) {
-                const bool panelOff = &native_legacy_panel_off &&
-                                      __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0u;
-                if (!panelOff) {
-                    bool locked = false;
-                    if (&native_aks_keybag_locked_fast) locked = native_aks_keybag_locked_fast() != 0;
-                    else if (&native_aks_query_keybag_state) native_aks_query_keybag_state(nullptr, &locked, nullptr, nullptr);
-                    if (locked) lockScreenPowerSleep = true;
-                }
+        const uint64_t now = mach_absolute_time();
+        if (!swallow && pressedNow) {
+            powerHoldUntil = 0;
+            if (displayDark() || platformSleeping()) {
+                key = Key::Wake;
+                if (IOPMrootDomain *root = IOService::getPMRootDomain())
+                    root->requestUserActive(root, "sheng display key");
+            } else if (__atomic_load_n(&displayRequest, __ATOMIC_ACQUIRE) == Listening) {
+                key = Key::Tap;
+                tapDeadline = now + tapDelta;
+            } else {
+                bool locked = false;
+                if (&native_aks_keybag_locked_fast) locked = native_aks_keybag_locked_fast() != 0;
+                else if (&native_aks_query_keybag_state) native_aks_query_keybag_state(nullptr, &locked, nullptr, nullptr);
+                key = locked ? Key::LockedSleep : Key::Native;
             }
-            if (lockScreenPowerSleep) mask &= ~kReportPower;
-            if (physicalPowerReleased && lockScreenPowerSleep) {
-                lockScreenPowerSleep = false;
+        }
+        if (key == Key::Tap && physicalPower && now >= tapDeadline) key = Key::Native;
+        if (key == Key::Native && physicalPower && !(last & kReportPower)) powerHoldUntil = now + powerHoldDelta;
+        if (key != Key::Native) mask &= ~kReportPower;
+        if (releasedNow && !swallow) {
+            if (key == Key::Tap && !displayDark() && !platformSleeping()) {
+                uint32_t expected = Listening;
+                if (__atomic_compare_exchange_n(&displayRequest, &expected, DisplayOff, false,
+                                                __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                    thread_wakeup((event_t)&displayRequest);
+            } else if (key == Key::LockedSleep && !displayDark() && !platformSleeping()) {
                 if (IOPMrootDomain *root = IOService::getPMRootDomain()) (void)root->sleepSystem();
             }
+            tapDeadline = 0;
+            key = Key::Idle;
         }
-        const uint64_t nowAbs = mach_absolute_time();
-        if (!swallow && !lockScreenPowerSleep) {
-            if ((mask & kReportPower) && !(last & kReportPower)) {
-                powerHoldUntil = nowAbs + powerHoldDelta;
-            } else if (!(mask & kReportPower) && (last & kReportPower) && powerHoldUntil && nowAbs < powerHoldUntil) {
-                mask |= kReportPower;
-            } else if (!(mask & kReportPower) || nowAbs >= powerHoldUntil) {
-                if (!(mask & kReportPower)) powerHoldUntil = 0;
-            }
-        }
+        if (!physicalPower && (last & kReportPower) && now < powerHoldUntil) mask |= kReportPower;
+        else if (!physicalPower) powerHoldUntil = 0;
 #endif
         if (mask != last) {
             last = mask;
@@ -259,7 +284,9 @@ void buttonsThread(void *, wait_result_t) {
             if (sink) {sink(gSinkContext, mask); native_buttons_stats[2] = native_buttons_stats[2] + 1;}
         }
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-        if (powerHoldUntil && (last & kReportPower) && !physicalPower) {
+        if (key == Key::Tap && physicalPower) {
+            assert_wait_deadline((event_t)&gEvents, THREAD_UNINT, tapDeadline);
+        } else if (powerHoldUntil && (last & kReportPower) && !physicalPower) {
             assert_wait_deadline((event_t)&gEvents, THREAD_UNINT, powerHoldUntil);
         } else {
             assert_wait((event_t)&gEvents, THREAD_UNINT);
@@ -273,6 +300,25 @@ void buttonsThread(void *, wait_result_t) {
     }
 }
 }  // namespace
+
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+// Arm the wait before publishing the listener so release cannot lose a wakeup.
+// Return 1 for a physical tap, 0 for timeout/interruption, -1 for a second reader.
+extern "C" int sheng_wait_display_tap(void) {
+    uint64_t timeout = 0;
+    nanoseconds_to_absolutetime(60ull * NSEC_PER_SEC, &timeout);
+    if (assert_wait_deadline((event_t)&displayRequest, THREAD_ABORTSAFE,
+                             mach_absolute_time() + timeout) != THREAD_WAITING) return 0;
+    uint32_t expected = Absent;
+    if (!__atomic_compare_exchange_n(&displayRequest, &expected, Listening, false,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        clear_wait(current_thread(), THREAD_AWAKENED);
+        return -1;
+    }
+    thread_block(THREAD_CONTINUE_NULL);
+    return __atomic_exchange_n(&displayRequest, Absent, __ATOMIC_ACQ_REL) == DisplayOff ? 1 : 0;
+}
+#endif
 
 // Platform sleep (ShengSleep.cpp), on the boot core alone with interrupts masked: whether the power key was pressed, by its arbiter
 // status (latched, so a short press already over counts) or its real-time status. That press stays latched for buttonsIrq after the

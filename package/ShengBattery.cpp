@@ -89,6 +89,9 @@ extern "C" {volatile int32_t native_charger_auth_stats[32];}
 // [8] applied_fcc_ma, [9] acked_fcc_ma, [10] thermal_sets, [11] fcc_sets,
 // [12] thermal_result, [13] fcc_result, [14] adc5_faults, [15] ct_ticks.
 extern "C" {volatile int32_t native_charge_thermal_stats[16];}
+extern "C" uint64_t mach_continuous_time(void);
+// Single writer: the battery work loop. First column commits the row last.
+extern "C" {uint32_t sheng_power_samples[64][21];}
 
 #define SHENG_BAT_DC __attribute__((section("__DATA_CONST,__const")))
 
@@ -666,6 +669,29 @@ class ShengBattery : public IOPMPowerSource {
         if (symbol && str) setPSProperty(symbol, str);
         OSSafeReleaseNULL(str); OSSafeReleaseNULL(symbol);
     }
+    enum Sample { Periodic = 1, BeforeSleep, WakeCache, AfterRefresh };
+    uint32_t sampleNumber = 0, lastSampleSec = 0;
+    bool needWakeSample = false;
+
+    void recordPower(Sample stage) {
+        uint64_t ns = 0;
+        absolutetime_to_nanoseconds(mach_continuous_time(), &ns);
+        const uint32_t sec = (uint32_t)(ns / 1000000000ull);
+        if (stage == Periodic && sampleNumber && sec - lastSampleSec < 900) return;
+        lastSampleSec = sec;
+        const volatile int32_t *b = native_battery_stats, *r = native_battery_raw;
+        const volatile int32_t *c = native_charger_stats;
+        const int32_t fields[] = {(int32_t)sec, (int32_t)stage, (int32_t)bm.cycles_done,
+            b[1], b[2], b[5], r[0], r[1], r[2], r[3], r[4], r[5], r[6],
+            c[0], c[6], c[7], c[8], c[13], native_charge_thermal_stats[7], b[8]};
+        uint32_t *row = sheng_power_samples[sampleNumber % 64];
+        static_assert(sizeof(fields) + sizeof(uint32_t) == sizeof(sheng_power_samples[0]), "power row");
+        __atomic_store_n(row, 0, __ATOMIC_SEQ_CST);
+        for (unsigned i = 0; i < sizeof(fields) / sizeof(fields[0]); ++i)
+            __atomic_store_n(row + 1 + i, (uint32_t)fields[i], __ATOMIC_RELAXED);
+        __atomic_store_n(row, ++sampleNumber, __ATOMIC_RELEASE);
+    }
+
     void recordRaw() {
         static const int fields[8] = {BmCapacity, BmGauge1Remaining, BmGauge1Full, BmGauge2Remaining, BmGauge2Full, BmTemperature, BmCurrent, -1};
         for (unsigned i = 0; i < 7; ++i) native_battery_raw[i] = (bm.valid >> fields[i]) & 1u ? bm.value[fields[i]] : -999999;
@@ -828,6 +854,8 @@ class ShengBattery : public IOPMPowerSource {
         native_battery_stats[10] = (bm.valid >> BmUsbType) & 1u ? bm.value[BmUsbType] : -1;
         native_battery_stats[11] = s.full_mah; native_battery_stats[12] = s.design_mah; native_battery_stats[13] = s.cycles;
         recordRaw();
+        recordPower(needWakeSample ? AfterRefresh : Periodic);
+        needWakeSample = false;
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
         // Synchronize IOPMrootDomain::acAdaptorConnected on the very first known reading (even when booting on battery!)
         // and on every confirmed AC edge; otherwise XNU leaves acAdaptorConnected stuck true from boot.
@@ -995,6 +1023,7 @@ class ShengBattery : public IOPMPowerSource {
         }
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
         if (__atomic_exchange_n(&self->sleepPending, 0u, __ATOMIC_ACQ_REL)) {
+            self->recordPower(BeforeSleep);
             self->systemSleeping = true;
             self->updateChargeThermalTimer(false);
             if (self->wasUp && self->chargeThermalEnabled && self->lastExternal == 1) {
@@ -1003,6 +1032,8 @@ class ShengBattery : public IOPMPowerSource {
             }
         }
         if (__atomic_exchange_n(&self->wakePending, 0u, __ATOMIC_ACQ_REL)) {
+            self->recordPower(WakeCache);
+            self->needWakeSample = true;
             self->systemSleeping = false;
             self->lastCtMs = 0;
             if (self->wasUp) {

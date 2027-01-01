@@ -294,7 +294,7 @@ jobs:
               raise SystemExit('Installed UUID binding failed')
           PY
 
-      - name: Build the policy kernel
+      - name: Build the display button kernel
         id: build-images
         working-directory: UniXNU
         env:
@@ -336,6 +336,8 @@ jobs:
           data = image.read_bytes()
           if b'disabled.plist.policy.tmp' not in data or ctx.need_config()['XNU_OWNER_DATA_VOLUME_UUID'] != os.environ['VOLUME']:
               raise SystemExit('Wrong kernel or volume')
+          if not all(name in data for name in (b'unixnu_display_tap', b'unixnu_sleep_power', b'sheng display key')):
+              raise SystemExit('Missing display key or power telemetry')
           if any(name in data for name in (b'unixnu_aks_501', b'unixnu_slot_a', b'unixnu_boot_gpt')):
               raise SystemExit('Unexpected maintenance interface')
           subprocess.run(['python3', 'scripts/patch-xnu-entry-probe.py', image, '--panic-screen', '--no-reset'],
@@ -356,7 +358,7 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: sheng-macos-27-16k-460gib-policy
+          name: sheng-macos-27-16k-460gib-button
           path: artifacts/policy.zip.cms
           compression-level: 0
           retention-days: 1
