@@ -36,6 +36,20 @@ static void powerChanged(void *context) {
     @autoreleasepool { [(__bridge ShengAwake *)context refresh]; }
 }
 
+static NSAttributedString *styledMenuText(NSString *text, NSFont *font) {
+    return [[NSAttributedString alloc] initWithString:text attributes:@{
+        NSFontAttributeName: font,
+        NSForegroundColorAttributeName: NSColor.secondaryLabelColor,
+    }];
+}
+
+static NSMenuItem *noteItem(NSString *text) {
+    NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:text action:nil keyEquivalent:@""];
+    item.enabled = NO;
+    item.attributedTitle = styledMenuText(text, [NSFont systemFontOfSize:NSFont.smallSystemFontSize]);
+    return item;
+}
+
 @implementation ShengAwake
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
     [NSUserDefaults.standardUserDefaults registerDefaults:@{ACEnabled: @YES}];
@@ -45,13 +59,15 @@ static void powerChanged(void *context) {
     menu.delegate = self;
     _summary = [menu addItemWithTitle:@"" action:nil keyEquivalent:@""];
     _summary.enabled = NO;
+    [menu addItem:noteItem(@"屏幕仍按系统设置自动熄灭")];
+    [menu addItem:noteItem(@"按电源键仍可能让系统睡眠")];
     [menu addItem:NSMenuItem.separatorItem];
-    _ac = [menu addItemWithTitle:@"接电时保持唤醒" action:@selector(toggleAC:) keyEquivalent:@""];
+    _ac = [menu addItemWithTitle:@"接电时阻止自动睡眠" action:@selector(toggleAC:) keyEquivalent:@""];
     _ac.target = self;
     [menu addItem:NSMenuItem.separatorItem];
     [menu addItem:[NSMenuItem sectionHeaderWithTitle:@"使用电池时"]];
     _choices = [NSMutableArray array];
-    NSArray *labels = @[@"允许自动睡眠", @"保持唤醒 1 小时", @"保持唤醒 4 小时", @"保持唤醒至退出登录"];
+    NSArray *labels = @[@"允许自动睡眠", @"阻止自动睡眠 1 小时", @"阻止自动睡眠 4 小时", @"阻止自动睡眠至退出登录"];
     const NSInteger minutes[] = {0, 60, 240, -1};
     for (NSUInteger i = 0; i < labels.count; ++i) {
         NSMenuItem *item = [menu addItemWithTitle:labels[i] action:@selector(chooseBattery:) keyEquivalent:@""];
@@ -60,7 +76,7 @@ static void powerChanged(void *context) {
         [_choices addObject:item];
     }
     [menu addItem:NSMenuItem.separatorItem];
-    [menu addItemWithTitle:@"立即熄屏" action:@selector(displayOff:) keyEquivalent:@""].target = self;
+    [menu addItemWithTitle:@"立即关闭屏幕" action:@selector(displayOff:) keyEquivalent:@""].target = self;
     [menu addItemWithTitle:@"退出 Sheng Awake" action:@selector(terminate:) keyEquivalent:@""].target = NSApp;
     _status.menu = menu;
     _powerEvents = IOPSNotificationCreateRunLoopSource(powerChanged, (__bridge void *)self);
@@ -126,7 +142,7 @@ static void powerChanged(void *context) {
         item.state = item.tag == _minutes ? NSControlStateValueOn : NSControlStateValueOff;
     }
     NSString *power = supply == Adapter ? @"已接电" : @"使用电池";
-    NSString *mode = _assertion ? @"保持唤醒" : @"跟随系统";
+    NSString *mode = _assertion ? @"阻止自动睡眠" : @"允许自动睡眠";
     if (_deadline) {
         NSString *end = [NSDateFormatter localizedStringFromDate:_deadline dateStyle:NSDateFormatterNoStyle
                                                          timeStyle:NSDateFormatterShortStyle];
@@ -134,8 +150,9 @@ static void powerChanged(void *context) {
     }
     NSString *title = [NSString stringWithFormat:@"%@ · %@", power, mode];
     if (!_powerEvents || supply == Unknown) title = @"无法获取电源状态";
-    else if (want != (_assertion != 0)) title = @"无法切换唤醒状态";
+    else if (want != (_assertion != 0)) title = @"无法切换防睡眠状态";
     _summary.title = title;
+    _summary.attributedTitle = styledMenuText(title, [NSFont systemFontOfSize:NSFont.systemFontSize weight:NSFontWeightMedium]);
     _status.button.toolTip = title;
     _status.button.image = [NSImage imageWithSystemSymbolName:_assertion ? @"cup.and.saucer.fill" : @"cup.and.saucer"
                                    accessibilityDescription:title];
