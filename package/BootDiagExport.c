@@ -41,6 +41,150 @@ static const char d_prev_log[] BDE_DC = "The previous run's UFS log, copied befo
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_prev_log, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_prev_log, "S",
             d_prev_log);
 
+// Only the explicitly opted-in lab build links the matching UFS command.
+#if defined(SHENG_SLOT_MAINTENANCE)
+#include "ShengBootSlot.h"
+// On demand only. No user-selected LBA or partition data. The SHGPT001
+// prefix carries the LUN and blocks per table, then the PMBR, both headers
+// and both arrays follow. All disk access goes through ShengUfs readers.
+extern int native_ufs_part_find(const char *, uint32_t *, uint64_t *, uint64_t *) __attribute__((weak_import));
+extern int native_ufs_part_read(uint32_t, uint64_t, uint32_t, void *) __attribute__((weak_import));
+enum { GptBlock = 4096, GptMaxEntries = 512, GptEntrySize = 128, GptPrefix = 16 };
+
+static uint32_t sheng_gpt_u32(const uint8_t *p) {
+  uint32_t n;
+  memcpy(&n, p, sizeof(n));
+  return n;
+}
+
+static uint64_t sheng_gpt_u64(const uint8_t *p) {
+  uint64_t n;
+  memcpy(&n, p, sizeof(n));
+  return n;
+}
+
+// Check the header before following its LBAs. The offline decoder checks
+// array CRCs and compares both copies before accepting the backup.
+static int sheng_gpt_header(const uint8_t *h, uint64_t self) {
+  const uint32_t size = sheng_gpt_u32(h + 12);
+  if (sheng_gpt_u64(h) != 0x5452415020494645ULL || size < 92 || size > GptBlock ||
+      sheng_gpt_u64(h + 24) != self || sheng_gpt_u32(h + 84) != GptEntrySize) return 0;
+  uint32_t crc = 0xffffffffU;
+  for (uint32_t i = 0; i < size; ++i) {
+    if (i < 16 || i >= 20) crc ^= h[i];
+    for (unsigned bit = 0; bit < 8; ++bit)
+      crc = (crc >> 1) ^ ((crc & 1) ? 0xedb88320U : 0);
+  }
+  return ~crc == sheng_gpt_u32(h + 16);
+}
+
+static int sheng_gpt_copy(struct sysctl_req *req, uint8_t *buf) {
+  static const char slot_a[] BDE_DC = "boot_a";
+  static const char slot_b[] BDE_DC = "boot_b";
+  static const char signature[] BDE_DC = "SHGPT001";
+  uint32_t lun, other;
+  uint64_t first, blocks;
+  if (!native_ufs_part_find(slot_a, &lun, &first, &blocks) ||
+      !native_ufs_part_find(slot_b, &other, &first, &blocks) || lun != other) return ENOENT;
+
+  uint8_t *primary = buf + GptBlock;
+  uint8_t *backup = primary + GptBlock;
+  uint8_t *entries = backup + GptBlock;
+  if (!native_ufs_part_read(lun, 0, 2, buf)) return EIO;
+  if (!sheng_gpt_header(primary, 1)) return EINVAL;
+  const uint32_t count = sheng_gpt_u32(primary + 80);
+  if (!count || count > GptMaxEntries) return EINVAL;
+  const uint32_t span = (count * GptEntrySize + GptBlock - 1) / GptBlock;
+  const uint64_t last = sheng_gpt_u64(primary + 32);
+  const uint64_t lo = sheng_gpt_u64(primary + 40), hi = sheng_gpt_u64(primary + 48);
+  const uint64_t a = sheng_gpt_u64(primary + 72);
+  if (last > 0xffffffffULL || lo > hi || hi >= last || a < 2 || a >= lo || span > lo - a) return EINVAL;
+  if (!native_ufs_part_read(lun, last, 1, backup)) return EIO;
+  if (!sheng_gpt_header(backup, last) || sheng_gpt_u64(backup + 32) != 1 ||
+      memcmp(primary + 40, backup + 40, 32) || sheng_gpt_u32(backup + 80) != count) return EINVAL;
+  const uint64_t b = sheng_gpt_u64(backup + 72);
+  if (b <= hi || b >= last || span > last - b) return EINVAL;
+  if (!native_ufs_part_read(lun, a, span, entries) ||
+      !native_ufs_part_read(lun, b, span, entries + span * GptBlock)) return EIO;
+
+  uint8_t prefix[GptPrefix];
+  memcpy(prefix, signature, 8);
+  memcpy(prefix + 8, &lun, 4);
+  memcpy(prefix + 12, &span, 4);
+  const int rc = SYSCTL_OUT(req, prefix, sizeof(prefix));
+  if (rc) return rc;
+  return SYSCTL_OUT(req, buf, (3 + 2 * span) * GptBlock);
+}
+
+static int unixnu_boot_gpt SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (req->newptr || kauth_cred_getuid(kauth_cred_get()) != 0) return EPERM;
+  if (!&native_ufs_part_find || !&native_ufs_part_read) return ENOTSUP;
+  const size_t capacity = 3 * GptBlock + 2 * GptMaxEntries * GptEntrySize;
+  if (!req->oldptr) {
+    req->oldidx += GptPrefix + capacity;
+    return 0;
+  }
+  uint8_t *buf = IOMallocAligned(capacity, PAGE_SIZE);
+  if (!buf) return ENOMEM;
+  const int rc = sheng_gpt_copy(req, buf);
+  IOFreeAligned(buf, capacity);
+  return rc;
+}
+static const char d_boot_gpt[] BDE_DC = "Root-only snapshot of the boot LUN GPT";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_boot_gpt, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_boot_gpt, "S", d_boot_gpt);
+
+static struct ShengSlotReview slot_review;
+static unsigned slot_busy, slot_stage, slot_consumed;
+
+static int slot_control(struct sysctl_req *req) {
+  static const char status[] BDE_DC = "stage=%u slot=%c lun=%u flags=0x%02x table=%08x ticket=%08x consumed=%u";
+  static const char check[] BDE_DC = "check";
+  static const char confirm[] BDE_DC = "confirm-single-%c-%u-%08x-%08x-%08x-%08x-%08x-%08x";
+  char text[128];
+  const struct ShengSlotReview *r = &slot_review;
+  const int slot = r->lun ? (r->slot ? 'b' : 'a') : '-';
+  if (!req->newptr) {
+    const int n = snprintf(text, sizeof text, status, slot_stage, slot, r->lun, r->flags,
+                           r->table, r->ticket, slot_consumed);
+    if (n < 0 || (size_t)n >= sizeof text) return EIO;
+    return SYSCTL_OUT(req, text, (size_t)n + 1);
+  }
+  if (slot_consumed) return EALREADY;
+  char input[128];
+  size_t length = req->newlen;
+  if (!length || length >= sizeof input) return EINVAL;
+  int error = SYSCTL_IN(req, input, length);
+  if (error) return error;
+  if (input[length - 1] == 0) --length;
+  if (length == sizeof check - 1 && !memcmp(input, check, length)) {
+    memset(&slot_review, 0, sizeof slot_review);
+    slot_stage = native_ufs_boot_slot_action(0, &slot_review);
+    return slot_stage == 1 || slot_stage == 2 ? 0 : EIO;
+  }
+  if (slot_stage != 1) return EPERM;
+  const int n = snprintf(text, sizeof text, confirm, slot, r->lun, r->pmbr, r->primary,
+                         r->backup, r->entries, r->table, r->ticket);
+  if (n <= 0 || (size_t)n != length || memcmp(input, text, length)) return EINVAL;
+  slot_consumed = 1;
+  slot_stage = native_ufs_boot_slot_action(1, &slot_review);
+  return slot_stage == 3 ? 0 : EIO;
+}
+
+static int unixnu_boot_slot SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (kauth_cred_getuid(kauth_cred_get()) != 0) return EPERM;
+  if (__atomic_exchange_n(&slot_busy, 1U, __ATOMIC_ACQUIRE)) return EBUSY;
+  const int rc = slot_control(req);
+  __atomic_store_n(&slot_busy, 0U, __ATOMIC_RELEASE);
+  return rc;
+}
+static const char d_boot_slot[] BDE_DC = "Root-only sheng single-system boot success review and confirmation";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_boot_slot, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_boot_slot, "A", d_boot_slot);
+#endif
+
 // The WiFi module's last 512 lines (WifiProbe.cpp), oldest first, each "<ms since its first line> <level> <text>"; ENOENT before the
 // first. The board log keeps only the lines each 2 s slot had room for. Read with `sysctl -n kern.unixnu_wifi_log`.
 #include "WifiLogExport.h"
