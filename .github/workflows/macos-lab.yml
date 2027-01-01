@@ -22,9 +22,9 @@ on:
         options: ["all", "8gb", "12gb", "16gb"]
         default: "12gb"
       root_storage:
-        description: Build the userdata root image
+        description: Must be false for kernel-only updates
         type: boolean
-        default: true
+        default: false
       export_build_inputs:
         description: Export cached XNU objects and the SDK for a local build
         type: boolean
@@ -58,7 +58,6 @@ jobs:
       UNIXNU_IPSW_JOBS: 16
       HOMEBREW_NO_AUTO_UPDATE: 1
       GITHUB_TOKEN: ${{ github.token }}
-      UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
     steps:
       - name: Check out device sources
         uses: actions/checkout@v4
@@ -66,11 +65,11 @@ jobs:
           path: device
           submodules: recursive
 
-      - name: Require an existing desktop session for Touch ID
-        working-directory: device/drivers/NativeTouchID
+      - name: Check the kernel-only profile
         run: |
-          test "$(git rev-parse HEAD)" = efd6177d0dc3057c9be8e8e601cdad8f61c10648
-          git apply ../../package/TouchIDSession.patch
+          test '${{ inputs.ram }}' = 12gb
+          test '${{ inputs.page_size }}' = 16k
+          test '${{ inputs.root_storage }}' = false
 
       - name: Resolve refs and build target
         id: refs
@@ -187,22 +186,6 @@ jobs:
           DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version
           DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk iphoneos --show-sdk-version
 
-      - name: Download the verified 460 GiB seed source
-        uses: actions/download-artifact@v5
-        with:
-          name: sheng-macos-27-16k-460gib-slot-a
-          run-id: 52733180315
-          github-token: ${{ github.token }}
-          path: ${{ runner.temp }}/installed
-
-      - name: Reuse the exact installed seed
-        run: |
-          test '${{ inputs.ram }}' = 12gb
-          test '${{ inputs.page_size }}' = 16k
-          test '${{ inputs.root_storage }}' = true
-          python3 -m pip install --only-binary=:all: uefi-firmware==1.17
-          python3 device/package/recover-installed-fat.py "$RUNNER_TEMP/installed"
-
       - name: Install build tools
         run: |
           # Intel images ship LLVM 20, Rust, CMake, Ninja, OpenSSL and zstd.
@@ -255,16 +238,6 @@ jobs:
           rustup toolchain install "$RUST_CHANNEL" --profile minimal --component rust-src
           rustup default "$RUST_CHANNEL"
 
-      - name: Recover the installed Data seed from the FAT payload
-        env:
-          WORK_DIR: ${{ steps.refs.outputs.work_dir }}
-        run: |
-          mkdir -p "$WORK_DIR/runtime"
-          cd "$RUNNER_TEMP/installed"
-          mcopy -i installed.fat ::/EFI/UniXNU/Payloads/scratch-data.img data.dbr
-          echo '7fef18cbcd2f15ffd5c7461e4a0d999ff6c5c6b246a791236756c3ec89e38c8f  data.dbr' | shasum -a 256 -c -
-          cp data.dbr "$GITHUB_WORKSPACE/$WORK_DIR/runtime/data.dbr"
-
       - name: Identify kernel SDK cache
         id: kernel-sdk
         env:
@@ -295,80 +268,96 @@ jobs:
             ${{ steps.refs.outputs.work_dir }}/tree/.cache/fakeroot
             ${{ steps.refs.outputs.work_dir }}/tree/build/xnu
 
-      - name: Prepare installation
+      - name: Bind the installed Data UUID and prepare kernel inputs
         working-directory: UniXNU
         env:
-          DEFCONFIG: ${{ steps.refs.outputs.defconfig }}
-          UNIXNU_ROOT: ${{ github.workspace }}/UniXNU
+          VOLUME: ${{ secrets.SHENG_DATA_VOLUME_UUID }}
         run: |
-          ./unixnu defconfig "$DEFCONFIG" -D ../device --os macos-27
-          ./unixnu fetch --os macos-27
-          if [ '${{ inputs.root_storage }}' = true ]; then
-            python3 ../device/scripts/prepare-macos-install.py
-          else
-            python3 ../device/scripts/prepare-macos-install.py --reuse-policies
-          fi
-
-      - name: Build images
-        id: build-images
-        working-directory: device
-        run: |
-          scripts/package.sh \
-            --os macos-27 \
-            --page-size "${{ inputs.page_size }}" \
-            --ram "${{ inputs.ram }}" \
-            --gpu-backend native \
-            --unixnu ../UniXNU \
-            --uefi ../uefi-sheng
-
-      - name: Build root storage
-        if: inputs.root_storage
-        working-directory: UniXNU
-        run: |
+          ./unixnu defconfig sheng_macos_defconfig -D ../device --os macos-27
+          ./unixnu fetch -D ../device --os macos-27
+          python3 ../device/scripts/extract-files.py --device ../device
+          python3 ../device/drivers/Ath12kWifi/tools/fetch-sources.py
           python3 - <<'PY'
-          import subprocess, sys
+          import os, re, sys, uuid
           sys.path.insert(0, 'scripts')
           from unixnu.cli import parser
           from unixnu.config import Context
-          ctx = Context(parser().parse_args(['build', 'userdata', '-D', '../device', '--os', 'macos-27']))
-          objects = []
-          for window in ctx.board['userdata']['windows']:
-              name = window['name']
-              objects += ['--object', f'{name}.vroot={ctx.tree}/build/verified-root-{name}/hashes.bin']
-          subprocess.run(['./unixnu', 'build', 'userdata', '--os', 'macos-27', *objects], check=True)
+          ctx = Context(parser().parse_args(['build', 'kernel', '-D', '../device', '--os', 'macos-27']))
+          volume = str(uuid.UUID(os.environ['VOLUME'])).upper()
+          config, count = re.subn(r'^CONFIG_XNU_OWNER_DATA_VOLUME_UUID=.*$',
+                                  f'CONFIG_XNU_OWNER_DATA_VOLUME_UUID="{volume}"',
+                                  ctx.config_path.read_text(), flags=re.M)
+          if count != 1:
+              raise SystemExit('Missing or ambiguous Data UUID')
+          ctx.config_path.write_text(config)
+          if ctx.need_config()['XNU_OWNER_DATA_VOLUME_UUID'] != volume:
+              raise SystemExit('Installed UUID binding failed')
           PY
 
-      - name: Package the session-gated Touch ID and sleep-charge boot image for the local recipient
+      - name: Build the policy kernel
+        id: build-images
+        working-directory: UniXNU
         env:
-          WORK_DIR: ${{ steps.refs.outputs.work_dir }}
+          SHENG_RAM_GB: 12
         run: |
-          cmp "$RUNNER_TEMP/installed/data.dbr" "$WORK_DIR/runtime/data.dbr"
-          python3 - "$WORK_DIR" "$RUNNER_TEMP/installed" <<'PY'
-          import json, sys
+          ./unixnu build kernel -D ../device --os macos-27 --gpu-backend native --uefi ../uefi-sheng
+
+      - name: Prepare the payload kernel and matching signed root policy bundle
+        working-directory: UniXNU
+        env:
+          VOLUME: ${{ secrets.SHENG_DATA_VOLUME_UUID }}
+          UNIXNU_UEFI: ${{ github.workspace }}/uefi-sheng
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, shutil, subprocess, sys
           from pathlib import Path
-          work, old = map(Path, sys.argv[1:])
-          root = json.loads((work / "userdata/userdata-root.json").read_text())
-          if root["image_sha256"] != json.loads((old / "userdata-root.json").read_text())["image_sha256"]:
-              raise SystemExit("Charge build does not match installed root")
-          kernel = (work / "kernel/kernel.macho").read_bytes()
-          if root["image_sha256"] != "35b1c581c7074c626b4b3750af93901a988425e42671f1aaeafd7fd6e13de199":
-              raise SystemExit("Unexpected root storage identity")
-          for name in (b"unixnu_aks_501", b"unixnu_slot_a", b"unixnu_boot_gpt"):
-              if name + b"\0" in kernel:
-                  raise SystemExit(f"Unexpected maintenance interface: {name!r}")
+          sys.path.insert(0, 'scripts')
+          from unixnu import kernel
+          from unixnu.cli import parser
+          from unixnu.config import Context
+          ctx = Context(parser().parse_args(['build', 'kernel', '-D', '../device', '--os', 'macos-27']))
+          spec = ctx.board['payload']
+          if not spec['panic_screen'] or spec.get('entry_probe_reset_delay'):
+              raise SystemExit('Probe configuration changed')
+          out = Path(os.environ['RUNNER_TEMP']) / 'policy'
+          out.mkdir()
+          image = out / 'kernel.macho'
+          original = ctx.work / 'kernel/kernel.macho'
+          abi = kernel.adreno_abi_sha256(ctx)
+          if not abi:
+              raise SystemExit('Missing NativeAdreno ABI')
+          kernel.require_adreno_abi(original, abi)
+          shutil.copyfile(original, image)
+          bundle = out / 'kernel.macho.vroot'
+          shutil.copyfile(spec['root_policies'].format(tree=ctx.tree, out=ctx.work), bundle)
+          if not bundle.read_bytes().startswith(b'VROOTB01'):
+              raise SystemExit('Missing signed root policies')
+          args = ' '.join(spec['kernel_args'])
+          data = image.read_bytes()
+          if b'disabled.plist.policy.tmp' not in data or ctx.need_config()['XNU_OWNER_DATA_VOLUME_UUID'] != os.environ['VOLUME']:
+              raise SystemExit('Wrong kernel or volume')
+          if any(name in data for name in (b'unixnu_aks_501', b'unixnu_slot_a', b'unixnu_boot_gpt')):
+              raise SystemExit('Unexpected maintenance interface')
+          subprocess.run(['python3', 'scripts/patch-xnu-entry-probe.py', image, '--panic-screen', '--no-reset'],
+                         check=True, cwd=ctx.tree)
+          if b'_source_corecrypto14_bootstrap\0' in data:
+              line = ' '.join([args, *spec['install']['confirm_args']])
+              subprocess.run(['python3', 'scripts/seal-source-crypto-kernel.py', image, '--kernel-args', line],
+                             env=dict(os.environ, **kernel.version_env({}, ctx)), check=True, cwd=ctx.tree)
+          record = dict(commit=os.environ['GITHUB_SHA'], volume=os.environ['VOLUME'], kernel_args=args,
+                        adreno_abi=abi, files={f.name: hashlib.sha256(f.read_bytes()).hexdigest() for f in (image, bundle)})
+          (out / 'policy.json').write_text(json.dumps(record, indent=2) + '\n')
           PY
-          mkdir -p artifacts "$RUNNER_TEMP/charge"
-          cp "$WORK_DIR/boot/boot-12gb.img" "$RUNNER_TEMP/charge/boot-12gb-menu5-session.img"
-          cp "$WORK_DIR/package.manifest.json" "$WORK_DIR/payload/payload.json" "$WORK_DIR/userdata/userdata-root.json" "$RUNNER_TEMP/charge/"
-          zip -0j "$RUNNER_TEMP/charge.zip" "$RUNNER_TEMP/charge/"*
+          zip -j "$RUNNER_TEMP/policy.zip" "$RUNNER_TEMP/policy/"*
+          mkdir -p ../artifacts
           "$(brew --prefix openssl@3)/bin/openssl" cms -encrypt -binary -aes-256-gcm -outform DER \
-            -recip device/package/charge-recipient.pem -keyopt rsa_padding_mode:oaep \
-            -in "$RUNNER_TEMP/charge.zip" -out artifacts/session.zip.cms
+            -recip ../device/package/charge-recipient.pem -keyopt rsa_padding_mode:oaep \
+            -in "$RUNNER_TEMP/policy.zip" -out ../artifacts/policy.zip.cms
 
       - uses: actions/upload-artifact@v4
         with:
-          name: sheng-macos-27-16k-460gib-session
-          path: artifacts/session.zip.cms
+          name: sheng-macos-27-16k-460gib-policy
+          path: artifacts/policy.zip.cms
           compression-level: 0
           retention-days: 1
 
