@@ -47,6 +47,9 @@ static void setAssertion(IOPMAssertionID *token, BOOL enabled, CFStringRef type,
     BatteryChoice _batteryChoice;
     NSDate *_deadline;
     NSTimer *_expiry;
+    NSTimer *_lidRenewal;
+    BOOL _lidHeld, _lidUnsupported;
+    int _lidError;
     CFRunLoopSourceRef _powerEvents;
     IOPMAssertionID _idle, _network;
 }
@@ -188,6 +191,44 @@ static NSArray<NSButton *> *modeButtons(NSArray<NSString *> *labels, id target, 
     [self refresh];
 }
 
+// The kernel holds a 60 s lease, not a preference. Renew on the main loop
+// so an unresponsive app cannot leave the tablet running in a closed bag.
+- (void)updateLidLease:(BOOL)wanted {
+    if (_lidUnsupported) return;
+    if (!wanted) {
+        [_lidRenewal invalidate];
+        _lidRenewal = nil;
+        _lidError = 0;
+        if (!_lidHeld) return;
+    }
+
+    int value = wanted ? 1 : 0;
+    int rc = sysctlbyname("kern.unixnu_lid_background", NULL, NULL, &value, sizeof(value));
+    int error = rc == 0 ? 0 : errno;
+    if (error == ENOENT || error == ENOTSUP) {
+        // An older image still supports all existing power and display controls.
+        _lidUnsupported = YES;
+        [_lidRenewal invalidate];
+        _lidRenewal = nil;
+        _lidHeld = NO;
+        _lidError = 0;
+        return;
+    }
+    if (!error) _lidHeld = wanted;
+    if (error && error != _lidError) NSLog(@"Lid policy request failed: %d", error);
+    _lidError = error;
+    if (wanted && !_lidRenewal) {
+        _lidRenewal = [NSTimer timerWithTimeInterval:15 target:self
+            selector:@selector(renewLid:) userInfo:nil repeats:YES];
+        [NSRunLoop.mainRunLoop addTimer:_lidRenewal forMode:NSRunLoopCommonModes];
+    }
+}
+
+- (void)renewLid:(NSTimer *)timer {
+    // Re-read the current source instead of renewing a stale AC preference.
+    [self refresh];
+}
+
 - (void)refresh {
     if (_deadline && _deadline.timeIntervalSinceNow <= 0) {
         _batteryChoice = BatteryAllowSleep;
@@ -203,6 +244,8 @@ static NSArray<NSButton *> *modeButtons(NSArray<NSString *> *labels, id target, 
                                         (supply == Battery && _batteryChoice == BatteryBackground));
     setAssertion(&_idle, wantIdle, kIOPMAssertPreventUserIdleSystemSleep, CFSTR("Sheng Awake"));
     setAssertion(&_network, wantNetwork, kIOPMAssertNetworkClientActive, CFSTR("Sheng Awake: remote access"));
+
+    [self updateLidLease:wantNetwork && _network && _idle];
 
     _acHeader.stringValue = supply == Adapter ? @"接电时 · 当前" : @"接电时 · 预设";
     _batteryHeader.stringValue = supply == Battery ? @"使用电池时 · 当前" : @"使用电池时 · 预设";
@@ -233,6 +276,9 @@ static NSArray<NSButton *> *modeButtons(NSArray<NSString *> *labels, id target, 
     else if (wantNetwork && !_network) title = _idle ? @"后台唤醒失败 · 仅阻止自动睡眠" : @"后台唤醒失败";
     else if (!wantNetwork && _network) title = @"未能解除后台唤醒";
     else if (wantIdle != (_idle != 0)) title = @"无法切换防睡眠状态";
+    else if (_lidError) title = wantNetwork ? @"后台唤醒 · 合盖请求失败" : @"合盖请求释放失败";
+    else if (_lidHeld) title = [NSString stringWithFormat:@"%@ · 合盖时保持后台唤醒", power];
+    else if (wantNetwork && _lidUnsupported) title = [NSString stringWithFormat:@"%@ · 后台唤醒（不含合盖）", power];
     _summary.stringValue = title;
     _status.button.toolTip = title;
     NSImage *image = _network ? [NSImage imageWithSystemSymbolName:@"cup.and.heat.waves.fill"
@@ -275,6 +321,7 @@ static NSArray<NSButton *> *modeButtons(NSArray<NSString *> *labels, id target, 
 - (void)applicationWillTerminate:(NSNotification *)notification {
     [self cancelDisplayOff:nil];
     [_expiry invalidate];
+    [self updateLidLease:NO];
     if (_network) IOPMAssertionRelease(_network);
     if (_idle) IOPMAssertionRelease(_idle);
     if (_powerEvents) {
