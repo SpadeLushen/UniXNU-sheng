@@ -92,6 +92,9 @@ extern "C" {volatile int32_t native_charge_thermal_stats[16];}
 extern "C" uint64_t mach_continuous_time(void);
 // Single writer: the battery work loop. First column commits the row last.
 extern "C" {uint32_t sheng_power_samples[64][21];}
+// Keep timed rows separate from event bursts and from long-sleep history.
+extern "C" {uint32_t sheng_wake_samples[256][37];}
+extern "C" volatile uint32_t native_usb_stats[54] __attribute__((weak_import));
 
 #define SHENG_BAT_DC __attribute__((section("__DATA_CONST,__const")))
 
@@ -124,7 +127,7 @@ const ShengChargeCrypto kChargeCrypto = {chargeRandom, chargeHmac};
 class ShengBattery : public IOPMPowerSource {
     OSDeclareDefaultStructors(ShengBattery)
     IOWorkLoop *loop = nullptr;
-    IOTimerEventSource *request = nullptr, *refresh = nullptr;
+    IOTimerEventSource *request = nullptr, *refresh = nullptr, *wakeTimer = nullptr;
     IOInterruptEventSource *inbox = nullptr;
     IOSimpleLock *ringLock = nullptr;
     struct {uint32_t length; uint8_t data[kMessage];} ring[kRing];
@@ -643,6 +646,7 @@ class ShengBattery : public IOPMPowerSource {
                 }
             }
             n = sheng_charge_auth_next(&auth, chargeNowMs(), out);
+            if (tracing) trace(Auth);
         }
         if (!n) {
             const uint32_t delay = sheng_charge_auth_wait_ms(&auth, chargeNowMs());
@@ -672,6 +676,76 @@ class ShengBattery : public IOPMPowerSource {
     enum Sample { Periodic = 1, BeforeSleep, WakeCache, AfterRefresh };
     uint32_t sampleNumber = 0, lastSampleSec = 0;
     bool needWakeSample = false;
+
+    enum Trace { WakeStart = 1, Tick, Cycle, Cable, Auth, Channel, Before };
+    uint64_t wakeStartMs = 0;
+    uint32_t wakeID = 0, traceSeq = 0, ticks = 0, events = 0;
+    uint32_t priorGen = 0, priorStatus = 0, priorChange = 0, priorVbus = 0;
+    uint32_t priorAuth = 0, priorAttach = 0;
+    bool tracing = false, hadUcsi = false;
+
+    // Serialized by the battery work loop. Event rows carry the last completed
+    // battery publication, never a mix of fields from a partly read cycle.
+    void trace(Trace kind) {
+        if (!tracing && kind != Before) return;
+        const uint64_t now = chargeNowMs();
+        const uint32_t elapsed = kind == Before ? 0 : (uint32_t)(now - wakeStartMs);
+        uint32_t gen = 0, status = 0;
+        const bool known = qcom_ucsi_connection && qcom_ucsi_connection(&gen, &status);
+        const volatile uint32_t *u = &native_usb_stats ? native_usb_stats : nullptr;
+        const uint32_t change = u ? u[43] : ~0u, vbus = u ? u[35] : ~0u;
+        if (kind == Cable && known == hadUcsi && priorGen == gen && priorStatus == status &&
+            priorChange == change && priorVbus == vbus) return;
+        if (kind == Auth && priorAuth == auth.state && priorAttach == auth.generation) return;
+        if (kind == Cable || kind == WakeStart) {
+            priorGen = gen; priorStatus = status; hadUcsi = known;
+            priorChange = change; priorVbus = vbus;
+        }
+        if (kind == Auth || kind == WakeStart) {
+            priorAuth = auth.state; priorAttach = auth.generation;
+        }
+        const volatile int32_t *b = native_battery_stats, *r = native_battery_raw, *c = native_charger_stats;
+        const auto pd = [this](unsigned i) -> int32_t {
+            return (auth.diagnostic_valid & (1u << i)) ? auth.diagnostic[i] : -1;
+        };
+        const int32_t data[] = {
+            (int32_t)(kind == Before ? wakeID + 1 : wakeID), (int32_t)elapsed, (int32_t)kind,
+            b[6], (int32_t)wasUp, b[5], b[1], r[0], r[1], r[2], r[3], r[4], b[2], r[6], r[5],
+            c[0], c[6], c[7], c[1], c[2], c[3], c[12], c[13],
+            known ? (int32_t)gen : -1, known ? (int32_t)status : -1,
+            (int32_t)change, (int32_t)vbus,
+            (int32_t)auth.generation, (int32_t)auth.state, auth.result, (int32_t)auth.adapter_verified,
+            pd(ChargePdo2), pd(ChargeFastMode), pd(ChargeQuickType), pd(ChargeVdmVoltage), b[8]
+        };
+        const unsigned index = (kind == Tick || kind == WakeStart || kind == Before)
+            ? ticks++ % 128u : 128u + events++ % 128u;
+        uint32_t *row = sheng_wake_samples[index];
+        static_assert(sizeof(data) + sizeof(uint32_t) == sizeof(sheng_wake_samples[0]), "wake row");
+        __atomic_store_n(row, 0, __ATOMIC_SEQ_CST);
+        for (unsigned i = 0; i < sizeof(data) / sizeof(data[0]); ++i)
+            __atomic_store_n(row + i + 1, (uint32_t)data[i], __ATOMIC_RELAXED);
+        __atomic_store_n(row, ++traceSeq, __ATOMIC_RELEASE);
+    }
+
+    static void wakeTick(OSObject *owner, IOTimerEventSource *sender) {
+        ShengBattery *self = OSDynamicCast(ShengBattery, owner);
+        if (!self || !self->tracing || self->systemSleeping) return;
+        self->trace(Tick);
+        const uint64_t elapsed = chargeNowMs() - self->wakeStartMs;
+        if (elapsed >= 60000) {
+            self->tracing = false;
+            return;
+        }
+        // Never enqueue behind an active refresh, a timeout or MiPPS auth.
+        if (self->wasUp && self->bm.cursor == 0xff && !self->auth.pending &&
+            !self->bm.in_flight && !self->bm.limit_in_flight && self->bm.keyboard_in_flight < 0 &&
+            self->bm.suspend_in_flight < 0 && self->bm.thermal_in_flight < 0 && !self->bm.fcc_in_flight &&
+            (self->auth.state == ChargeIdle || self->auth.state == ChargeDone || self->auth.state == ChargeFailed)) {
+            sheng_battmgr_refresh(&self->bm, 0);
+            self->pump();
+        }
+        sender->setTimeoutMS((uint32_t)(1000 - elapsed % 1000));
+    }
 
     void recordPower(Sample stage) {
         uint64_t ns = 0;
@@ -936,6 +1010,8 @@ class ShengBattery : public IOPMPowerSource {
         }
         pump();
         counters();
+        if (result == BmCycleDone) trace(Cycle);
+        else if (tracing && (priorAuth != auth.state || priorAttach != auth.generation)) trace(Auth);
     }
 
     static void inboxAction(OSObject *owner, IOInterruptEventSource *, int) {
@@ -974,6 +1050,7 @@ class ShengBattery : public IOPMPowerSource {
             }
             const bool before = self->wasUp;
             self->wasUp = up;
+            self->trace(Channel);
             if (up && !before) {
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
                 self->ensureSleepInterest();
@@ -1023,6 +1100,9 @@ class ShengBattery : public IOPMPowerSource {
         }
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
         if (__atomic_exchange_n(&self->sleepPending, 0u, __ATOMIC_ACQ_REL)) {
+            self->wakeTimer->cancelTimeout();
+            self->tracing = false;
+            self->trace(Before);
             self->recordPower(BeforeSleep);
             self->systemSleeping = true;
             self->updateChargeThermalTimer(false);
@@ -1035,6 +1115,11 @@ class ShengBattery : public IOPMPowerSource {
             self->recordPower(WakeCache);
             self->needWakeSample = true;
             self->systemSleeping = false;
+            self->wakeStartMs = chargeNowMs();
+            ++self->wakeID;
+            self->tracing = true;
+            self->trace(WakeStart);
+            self->wakeTimer->setTimeoutMS(1000);
             self->lastCtMs = 0;
             if (self->wasUp) {
                 if (self->auth.state == ChargeDone || self->auth.state == ChargeFailed)
@@ -1082,7 +1167,9 @@ class ShengBattery : public IOPMPowerSource {
             if (!length) break;
             if (qcom_ucsi_receive && length >= 4 && (data[0] | data[1] << 8 | data[2] << 16 | (uint32_t)data[3] << 24) == 32779u) {
                 self->ucsiSend(qcom_ucsi_receive(data, length, self->ucsiOut));
+                self->trace(Cable);
                 self->observeCable();
+                self->trace(Auth);
                 self->pump();
                 continue;
             }
@@ -1173,6 +1260,7 @@ public:
         inbox = IOInterruptEventSource::interruptEventSource(this, &ShengBattery::inboxAction);
         request = IOTimerEventSource::timerEventSource(this, &ShengBattery::requestAction);
         refresh = IOTimerEventSource::timerEventSource(this, &ShengBattery::refreshAction);
+        wakeTimer = IOTimerEventSource::timerEventSource(this, &ShengBattery::wakeTick);
         ucsiTimer = IOTimerEventSource::timerEventSource(this, &ShengBattery::ucsiTick);
         panTimer = IOTimerEventSource::timerEventSource(this, &ShengBattery::panAction);
         dpSwapTimer = IOTimerEventSource::timerEventSource(this, &ShengBattery::dpSwapAction);
@@ -1180,7 +1268,8 @@ public:
         acDebounceTimer = IOTimerEventSource::timerEventSource(this, &ShengBattery::acDebounceAction);
         chargeThermalTimer = IOTimerEventSource::timerEventSource(this, &ShengBattery::chargeThermalAction);
         if (!loop || !ringLock || !inbox || !request || !refresh || !ucsiTimer || !panTimer || !dpSwapTimer || !authTimer ||
-            !acDebounceTimer || !chargeThermalTimer ||
+            !acDebounceTimer || !chargeThermalTimer || !wakeTimer ||
+            loop->addEventSource(wakeTimer) != kIOReturnSuccess ||
             loop->addEventSource(inbox) != kIOReturnSuccess ||
             loop->addEventSource(request) != kIOReturnSuccess || loop->addEventSource(refresh) != kIOReturnSuccess ||
             loop->addEventSource(ucsiTimer) != kIOReturnSuccess || loop->addEventSource(panTimer) != kIOReturnSuccess ||

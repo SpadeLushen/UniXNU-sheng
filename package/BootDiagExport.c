@@ -548,6 +548,41 @@ static const char d_sleep_power[] BDE_DC = "Battery snapshots: 1 periodic 2 slee
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_sleep_power, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
             NULL, 0, unixnu_sleep_power, "A", d_sleep_power);
 
+extern uint32_t sheng_wake_samples[256][37] __attribute__((weak_import));
+static int unixnu_wake_power SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (!&sheng_wake_samples) return ENOTSUP;
+  static const char header[] BDE_DC =
+      "seq wake ms kind cycle link flags pct raw g1 full1 g2 full2 mV uA temp usb usb_mV usb_mA "
+      "type adapter real watts charger ucsi_gen ucsi_status change vbus attach auth result verified pdo2 fast quick adapter_mv errors\n";
+  const size_t cap = sizeof(header) + 256u * 37u * 12u;
+  char *text = IOMallocData(cap);
+  if (!text) return ENOMEM;
+  size_t at = sizeof(header) - 1;
+  memcpy(text, header, sizeof(header));
+  for (unsigned i = 0; i < 256; i++) {
+    uint32_t *row = sheng_wake_samples[i];
+    const uint32_t seq = __atomic_load_n(row, __ATOMIC_ACQUIRE);
+    if (!seq) continue;
+    int32_t a[37];
+    a[0] = (int32_t)seq;
+    for (unsigned j = 1; j < 37; ++j) a[j] = (int32_t)__atomic_load_n(row + j, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    if (__atomic_load_n(row, __ATOMIC_ACQUIRE) != seq) continue;
+    for (unsigned j = 0; j < 37; ++j) {
+      int n = snprintf(text + at, cap - at, "%d%c", a[j], j == 36 ? '\n' : ' ');
+      if (n <= 0 || (size_t)n >= cap - at) { IOFreeData(text, cap); return EOVERFLOW; }
+      at += (size_t)n;
+    }
+  }
+  const int error = SYSCTL_OUT(req, text, at + 1);
+  IOFreeData(text, cap);
+  return error;
+}
+static const char d_wake_power[] BDE_DC = "First wake minute: timed samples, published cycles, UCSI and charger state edges";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_wake_power, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_wake_power, "A", d_wake_power);
+
 static int unixnu_charger_diag SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
   char text[1536];
@@ -991,7 +1026,7 @@ static int unixnu_sleep_psci SYSCTL_HANDLER_ARGS {
   if (value < 0) return EINVAL;
   return armcpu_sleep_psci_control(1, (uint32_t)value) < 0 ? ENOMEM : 0;
 }
-static const char d_sleep_psci[] BDE_DC = "Platform sleep deep wait PSCI power_state (0=WFI, 0x40000004=core power-down, 0x41000044=cluster)";
+static const char d_sleep_psci[] BDE_DC = "Platform sleep deep wait PSCI power_state (0=WFI, 0x40000004=core, 0x4100c344=full APSS cluster)";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_sleep_psci, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             NULL, 0, unixnu_sleep_psci, "I", d_sleep_psci);
 
@@ -1207,6 +1242,91 @@ SYSCTL_PROC(_hw, OID_AUTO, unixnu_dpu_ubwc_scanout, CTLTYPE_INT | CTLFLAG_RW | C
 static const char d_pm_settings[] BDE_DC = "Sheng power policy mode, IOPM settings mask, and live power state";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_pm_settings, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_pm_settings, "A",
             d_pm_settings);
+
+extern int armcpu_psci_osi_control(int set, int value) __attribute__((weak_import));
+static int unixnu_psci_osi SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  if (!&armcpu_psci_osi_control) return ENOTSUP;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  int value = armcpu_psci_osi_control(0, 0);
+  if (value < 0) return ENOTSUP;
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  if (value != 0 && value != 1) return EINVAL;
+  return armcpu_psci_osi_control(1, value) == 0 ? 0 : EIO;
+}
+static const char d_psci_osi[] BDE_DC = "PSCI suspend mode (0=Platform-Coordinated, 1=OS-Initiated via PSCI_SET_SUSPEND_MODE)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_psci_osi, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_psci_osi, "I", d_psci_osi);
+
+extern int armcpu_sleep_wake_after_control(int set, uint32_t seconds) __attribute__((weak_import));
+static int unixnu_sleep_wake_after SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  if (!&armcpu_sleep_wake_after_control) return ENOTSUP;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  int value = armcpu_sleep_wake_after_control(0, 0);
+  if (value < 0) return ENOTSUP;
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  if (value < 0 || value > 3600) return EINVAL;
+  return armcpu_sleep_wake_after_control(1, (uint32_t)value) == 0 ? 0 : EINVAL;
+}
+static const char d_sleep_wake_after[] BDE_DC = "Platform sleep timer wake deadline in seconds (0=disabled, 1..3600)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_sleep_wake_after, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_sleep_wake_after, "I", d_sleep_wake_after);
+
+extern size_t sheng_soc_sleep_stats_format(char *out, size_t capacity) __attribute__((weak_import));
+static int unixnu_soc_sleep_stats SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  if (!&sheng_soc_sleep_stats_format) return ENOTSUP;
+  const size_t capacity = 16384u;
+  char *text = IOMallocData(capacity);
+  if (!text) return ENOMEM;
+  const size_t length = sheng_soc_sleep_stats_format(text, capacity);
+  text[length] = 0;
+  const int error = SYSCTL_OUT(req, text, length + 1);
+  IOFreeData(text, capacity);
+  return error;
+}
+static const char d_soc_sleep_stats[] BDE_DC = "SM8550 hardware RPMh (AOSD/CXSD/DDR), SMEM subsystem sleep stats, and APPS RSC TCS snapshot";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_soc_sleep_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_soc_sleep_stats, "A", d_soc_sleep_stats);
+
+extern size_t qcom_pmgr_audit_format(char *out, size_t cap) __attribute__((weak_import));
+static int unixnu_pmgr SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (!&qcom_pmgr_audit_format) return ENOTSUP;
+  const size_t capacity = 16384u;
+  char *text = IOMallocData(capacity);
+  if (!text) return ENOMEM;
+  const size_t length = qcom_pmgr_audit_format(text, capacity);
+  text[length] = 0;
+  const int error = SYSCTL_OUT(req, text, length + 1);
+  IOFreeData(text, capacity);
+  return error;
+}
+static const char d_pmgr[] BDE_DC = "QcomPMGR live GDSC table, RPMh client ledger, TCS plan, AOSS QMP and SMP2P status";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_pmgr, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_pmgr, "A", d_pmgr);
+
+extern int qcom_pmgr_mode_control(int set, uint32_t value) __attribute__((weak_import));
+static int unixnu_pmgr_mode SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  if (!&qcom_pmgr_mode_control) return ENOTSUP;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  int value = qcom_pmgr_mode_control(0, 0);
+  if (value < 0) return ENOTSUP;
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  if (value < 0 || value > 1) return EINVAL;
+  return qcom_pmgr_mode_control(1, (uint32_t)value) == 0 ? 0 : EIO;
+}
+static const char d_pmgr_mode[] BDE_DC = "QcomPMGR operating mode (0=off baseline, 1=S3 default)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_pmgr_mode, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_pmgr_mode, "I", d_pmgr_mode);
 
 extern void native_wifi_logf(int, const char *, ...) __attribute__((weak_import));
 /* Opt-in capture of the cache loader's own error log. Runs on the log writer,

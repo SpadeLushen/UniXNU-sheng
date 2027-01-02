@@ -162,6 +162,10 @@ jobs:
           ref: ${{ steps.refs.outputs.core_ref }}
           path: UniXNU
           submodules: recursive
+      - name: Apply ArmCpu 19 to the pinned core driver
+        run: |
+          git -C UniXNU/drivers/ArmCpu rev-parse HEAD | grep -qx 3c8744fc103254033712706f8c45d31d4e386a72
+          git -C UniXNU/drivers/ArmCpu apply "$GITHUB_WORKSPACE/device/patches/armcpu-cluster.patch"
       - name: Check out NativeMetal sources
         uses: actions/checkout@v4
         with:
@@ -305,7 +309,7 @@ jobs:
               raise SystemExit('Installed UUID binding failed')
           PY
 
-      - name: Build the lid-aware kernel with manual A/B success confirmation
+      - name: Build the cluster sleep kernel with lid control and A/B maintenance
         id: build-images
         working-directory: UniXNU
         env:
@@ -349,6 +353,10 @@ jobs:
               raise SystemExit('Wrong kernel or volume')
           if not all(name in data for name in (b'unixnu_display_tap', b'unixnu_sleep_power', b'sheng display key')):
               raise SystemExit('Missing display key or power telemetry')
+          for symbol in (b'unixnu_pmgr', b'unixnu_soc_sleep_stats', b'unixnu_wake_power',
+                         b'_armcpu_sleep_deep_gicd', b'_sheng_cluster_prepared'):
+              if symbol + b'\0' not in data:
+                  raise SystemExit(f'Missing sleep component: {symbol!r}')
           if b'unixnu_lid_background\0' not in data:
               raise SystemExit('Missing macOS lid lease')
           if any(name in data for name in (b'unixnu_aks_501', b'unixnu_slot_a', b'unixnu_slot_b')):
@@ -374,7 +382,7 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: sheng-macos-27-16k-460gib-lid
+          name: sheng-macos-27-16k-460gib-power
           path: artifacts/policy.zip.cms
           compression-level: 0
           retention-days: 1
